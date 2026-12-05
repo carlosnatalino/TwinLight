@@ -1,0 +1,5 @@
+# Only the package and its requirements go into the image.
+*
+!requirements.txt
+!tapi213/
+tapi213/**/__pycache__

@@ -1,0 +1,4 @@
+# The adapter's runtime dependencies, pinned to the versions its tests run on.
+fastapi==0.162.0
+uvicorn[standard]==0.54.0
+httpx==0.28.1

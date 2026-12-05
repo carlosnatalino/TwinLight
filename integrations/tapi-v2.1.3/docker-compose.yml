@@ -1,0 +1,55 @@
+# TwinLight's T-API v2.1.3 adapter, on its own.
+#
+# A separate component: it reaches a running twin over HTTP (the twin's
+# public T-API v2.6.0 RESTCONF, plus /internal/services/{uuid} for routes) and
+# serves T-API v2.1.3 RESTCONF to clients such as ETSI TeraFlowSDN. It does not
+# start a twin, and the twin does not need it.
+#
+# Usage, from the repository root, with a twin already up (e.g. the root
+# `docker compose up`, which publishes the twin on port 8080):
+#
+#   docker compose -f integrations/tapi-v2.1.3/docker-compose.yml up --build -d
+#   curl -s localhost:8213/restconf/data/tapi-common:context | head -c 400
+#
+# Settings (environment or an .env file next to this one; see README.md):
+#   TWIN_BASE_URL            the twin, as the container reaches it
+#                            (default: the host's port 8080)
+#   TWINLIGHT_API_TOKEN      the token the adapter presents to the twin, when
+#                            the twin has TWINLIGHT_API_TOKENS set
+#   ADAPTER_API_TOKENS       tokens the adapter requires of its own clients
+#                            (comma-separated; unset: no authentication)
+#   TAPI213_ADAPTER_BIND     the host address the port is published on
+#                            (default 127.0.0.1: this host only)
+#   TAPI213_ADAPTER_PORT     the host port (default 8213)
+#
+# To join the twin's compose network instead of going through the host, set
+# TWIN_BASE_URL=http://twin:8080 and add the network (README.md § Running).
+
+name: ${TAPI213_PROJECT:-twinlight-tapi213}
+
+services:
+  tapi213-adapter:
+    build:
+      context: ./adapter
+      dockerfile: Dockerfile
+    image: twinlight-tapi213-adapter:${TWINLIGHT_IMAGE_TAG:-latest}
+    environment:
+      TWIN_BASE_URL: ${TWIN_BASE_URL:-http://host.docker.internal:8080}
+      TWINLIGHT_API_TOKEN: ${TWINLIGHT_API_TOKEN:-}
+      ADAPTER_API_TOKENS: ${ADAPTER_API_TOKENS:-}
+      ADAPTER_POLL_SECONDS: ${ADAPTER_POLL_SECONDS:-5}
+      ADAPTER_CACHE_SECONDS: ${ADAPTER_CACHE_SECONDS:-1}
+      ADAPTER_HTTP_TIMEOUT: ${ADAPTER_HTTP_TIMEOUT:-120}
+      ADAPTER_LOG_LEVEL: ${ADAPTER_LOG_LEVEL:-INFO}
+    # host.docker.internal is built into Docker Desktop; on Linux this maps it
+    # to the host's gateway address.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${TAPI213_ADAPTER_BIND:-127.0.0.1}:${TAPI213_ADAPTER_PORT:-8213}:8213"
+    # It writes nothing and needs no privilege.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

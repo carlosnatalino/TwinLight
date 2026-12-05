@@ -70,6 +70,66 @@ jobs:
               || echo "_No coverage data._"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The T-API v2.1.3 adapter (integrations/tapi-v2.1.3) is a component of its
+  # own, so it has its own job: its tests are not under tests/ and do not count
+  # toward the twin's coverage gate. They need the twin installed: the
+  # contract tests run the adapter against a real twin built in-process.
+  tapi213-adapter:
+    name: T-API v2.1.3 adapter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install the twin and dev dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]"
+
+      # The root `ruff check .` (backend job) lints the adapter; its types are
+      # checked here, strictly, as a package of its own.
+      - name: Mypy (adapter, strict)
+        working-directory: integrations/tapi-v2.1.3/adapter
+        run: ../../../.venv/bin/mypy --strict tapi213
+
+      - name: Adapter tests
+        if: ${{ !cancelled() }}
+        run: uv run pytest integrations/tapi-v2.1.3/adapter/tests -q
+
+      - name: Build the adapter image
+        if: ${{ !cancelled() }}
+        run: docker build -t twinlight-tapi213-adapter:ci integrations/tapi-v2.1.3/adapter
+
+      # The image against a real twin: a native one from this checkout, on
+      # the routing tests' mesh, reached from the container through the host.
+      - name: Smoke-test the adapter image
+        run: |
+          equipment="$(uv run python -c 'from twinlight.example_data import find_example_file; print(find_example_file("eqpt_config.json"))')"
+          uv run twinlight --topology tests/fixtures/mesh_network.json -e "$equipment" \
+            --rest-host 0.0.0.0 --rest-port 8080 --snapshot-dir "$RUNNER_TEMP/snapshots" \
+            > "$RUNNER_TEMP/twin.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fsS http://localhost:8080/health >/dev/null 2>&1 && break; sleep 1; done
+          docker run -d --name tapi213-ci -p 8213:8213 \
+            --add-host=host.docker.internal:host-gateway \
+            -e TWIN_BASE_URL=http://host.docker.internal:8080 \
+            --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            twinlight-tapi213-adapter:ci
+          if ! integrations/tapi-v2.1.3/scripts/smoke.sh http://localhost:8213; then
+            echo "::error::the adapter image failed its smoke test"
+            docker logs tapi213-ci
+            cat "$RUNNER_TEMP/twin.log"
+            exit 1
+          fi
+          docker rm -f tapi213-ci >/dev/null
+
   frontend:
     name: Frontend (vitest + build)
     runs-on: ubuntu-latest
