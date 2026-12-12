@@ -130,6 +130,32 @@ jobs:
           fi
           docker rm -f tapi213-ci >/dev/null
 
+      # The same image and twin over HTTPS, the client authenticated by its
+      # certificate, as the compose file runs it. The twin of the step above
+      # is still up.
+      - name: Smoke-test it over HTTPS with a client certificate
+        env:
+          TAPI213_PROJECT: tapi213-ci-tls
+          TWINLIGHT_IMAGE_TAG: ci
+          ADAPTER_TLS_CERT_FILE: pki/server.crt
+          ADAPTER_TLS_KEY_FILE: pki/server.key
+          ADAPTER_TLS_CLIENT_CA_FILE: pki/ca.crt
+          ADAPTER_CA_FILE: integrations/tapi-v2.1.3/pki/ca.crt
+          ADAPTER_CLIENT_CERT_FILE: integrations/tapi-v2.1.3/pki/client.crt
+          ADAPTER_CLIENT_KEY_FILE: integrations/tapi-v2.1.3/pki/client.key
+        run: |
+          integrations/tapi-v2.1.3/scripts/dev-pki.sh
+          export TAPI213_ADAPTER_USER="$(id -u):$(id -g)"
+          compose=(docker compose -f integrations/tapi-v2.1.3/docker-compose.yml)
+          # --wait: until the container's own healthcheck passes.
+          if ! "${compose[@]}" up -d --no-build --wait \
+              || ! integrations/tapi-v2.1.3/scripts/smoke.sh https://localhost:8213; then
+            echo "::error::the adapter image failed its smoke test over HTTPS"
+            "${compose[@]}" logs
+            exit 1
+          fi
+          "${compose[@]}" down
+
   frontend:
     name: Frontend (vitest + build)
     runs-on: ubuntu-latest
