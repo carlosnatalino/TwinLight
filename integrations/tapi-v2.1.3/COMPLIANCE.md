@@ -6,7 +6,8 @@ only what that YANG and those RFCs define, refuses the rest with the RESTCONF
 error the RFCs assign, and serves only data the YANG defines. The tests check
 every body it serves against the YANG (`tests/support213.py:assert_valid`).
 This document lists what the adapter implements, what it refuses, how v2.1.3
-maps onto the twin's v2.6.0, and where TeraFlowSDN's requests depart from
+maps onto the twin's v2.6.0, which of RFC 8040's security requirements it
+meets in which configuration (§ 9), and where TeraFlowSDN's requests depart from
 v2.1.3.
 
 ## 1. Modules
@@ -183,6 +184,62 @@ new UUID. `update-connectivity-service` is a merge of the same.
 names. `update-service-interface-point` succeeds only when it leaves the SIP
 as it is, and answers `501` otherwise.
 
+## 9. Transport and authentication (RFC 8040 §2)
+
+T-API v2.1.3 defines no authentication, in its YANG or in its OpenAPI files,
+and neither do its reference implementation agreement (ONF TR-547 v1.1) and
+TR-527. TR-547 §2 makes RESTCONF the transport, so RFC 8040 §2 applies, and
+through it RFC 7589 §7.
+
+**With no settings the adapter does not conform to RFC 8040 §2**: it serves
+HTTP to anyone. That is for local use, and the compose file then publishes
+the port on this host only. `ADAPTER_API_TOKENS` over HTTP does not conform
+either, as the tokens cross the network in the clear. The configurations
+that conform, except for the points marked "not met" below, are HTTPS
+(`ADAPTER_TLS_CERT_FILE`, `ADAPTER_TLS_KEY_FILE`) with client certificates
+(`ADAPTER_TLS_CLIENT_CA_FILE`), with tokens, or with both.
+
+| Requirement | | When, and how |
+|---|---|---|
+| TLS is supported, and RESTCONF is not served without it (§2.1, MUST) | met with HTTPS | The port serves HTTPS only. A configuration that is incomplete or wrong stops the start instead of serving HTTP. |
+| TLS follows the recommendations of RFC 7525, now RFC 9325 (§2.1, SHOULD) | met with HTTPS | TLS 1.2 and 1.3. For TLS 1.2, the ECDHE suites with AES-GCM or ChaCha20-Poly1305. No renegotiation, compression or 0-RTT (§12). |
+| The `https` scheme and an X.509v3 server certificate (§2.2, MUST) | met with HTTPS | On port 8213, not on the scheme's default port 443. |
+| The client validates the server's certificate and identity (§2.3, §2.4, MUST) | the client's part | The certificate must name the address the client uses. |
+| Clients are authenticated for every protected resource (§2.5, MUST) | met with client certificates or tokens | Everything but `/health`, the event streams and `/.well-known/host-meta` included. `/health` is not a RESTCONF resource. It tells the twin's URL, whether the adapter reaches it, and the number of subscriptions. |
+| An unauthenticated client gets `401` with `access-denied` (§2.5, SHOULD) | met with client certificates or tokens | The handshake requests a client certificate without demanding one, so the answer is the `401`. |
+| TLS client certificates are required (§2.5, SHOULD) | met with client certificates and no tokens | |
+| Otherwise a registered HTTP authentication scheme (§2.5, MUST) | met with tokens | Bearer (RFC 6750) and Basic (RFC 7617). |
+| Certificates and HTTP authentication combined (§2.5, MAY) | met with client certificates and tokens | Either one is enough. A certificate takes precedence. |
+| The username of a client with a certificate is derived by RFC 7589 §7 (§2.5, MUST) | met with client certificates | See below. |
+| Otherwise the HTTP authentication scheme provides the username (§2.5, MUST) | met with Basic only, not verified | The username is the one the client sends: the token is checked, and any name goes with it. A bearer token provides none. |
+| The username is subject to the NETCONF access control model, NACM (§2.5; RFC 8341) | **not met** | There is no authorization. Every authenticated client may read and write everything, and the username is only logged. |
+
+A `401` must carry a challenge (RFC 9110 §15.5.2). No registered scheme
+stands for a TLS client certificate, so when only a certificate would do, the
+challenge is `ClientCertificate`, a name that is not registered.
+
+**RFC 7589 §7, the username of a certificate.** `ADAPTER_TLS_CERT_TO_NAME` is
+the ordered cert-to-name list (a), with SHA-256 fingerprints, and `*` for an
+entry of each configured CA. An entry matches the fingerprint of the
+certificate itself, or of a CA in `ADAPTER_TLS_CLIENT_CA_FILE` that is in the
+certificate's verified chain (b). All map types are implemented, with their
+normalisation: `specified`, `san-rfc822-name`, `san-dns-name`,
+`san-ip-address`, `san-any` and `common-name` (c). An entry that gives no
+username, or one with characters RFC 6241 §2.2 excludes, is passed over. When
+no entry is left, the adapter closes the TLS session before it reads a request
+(d), even when tokens are configured as well. The username belongs to the
+connection. No request header is taken as evidence of a certificate.
+
+**RFC 7589 §5, path validation.** OpenSSL validates the client's certificate
+chain (RFC 5280), and a certificate that fails ends the handshake, as a closed
+connection without a TLS alert. Revocation is **not** checked: there is no
+setting for a CRL, and no OCSP.
+
+TR-548 v1.1 §5.10.2 recommends RFC 6750 bearer tokens for the WebSocket
+streams of `tapi-streaming`, which the adapter does not implement (§ 1). The
+event streams of `tapi-notification` take the same credentials as every
+other resource, so a bearer token works there too.
+
 ## TeraFlowSDN
 
 TeraFlowSDN's `transport_api` driver (`develop`,
@@ -205,7 +262,8 @@ provisioned.
 | an unqualified `layer-protocol-qualifier` | an identity of tapi-photonic-media, so qualified | `invalid-value` | `tapi-photonic-media:PHOTONIC_LAYER_QUALIFIER_MC` |
 
 The adapter accepts the rest of TFS's usage as is. That includes
-`Content-Type: application/json`, HTTP Basic credentials, the DELETE URL of
+`Content-Type: application/json`, HTTP Basic credentials (and, with ETSI merge
+request !524, bearer tokens and client certificates), the DELETE URL of
 `delete_connectivity_service`, `include-link` as a list of link UUIDs, and the
 discovery in `config_getter`. When TFS reads services back, it looks for
 `connectivity-constraint` in the data entry, where v2.1.3 has none, and

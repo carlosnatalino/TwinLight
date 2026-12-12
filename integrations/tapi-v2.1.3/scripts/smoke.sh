@@ -5,8 +5,14 @@
 #
 #   integrations/tapi-v2.1.3/scripts/smoke.sh [ADAPTER_URL]
 #
-# ADAPTER_URL defaults to http://localhost:8213. Set ADAPTER_TOKEN when the
-# adapter requires one (ADAPTER_API_TOKENS). Needs curl and python3.
+# ADAPTER_URL defaults to http://localhost:8213. Needs curl and python3.
+# Credentials, for an adapter that requires them:
+#   ADAPTER_TOKEN                 one of its ADAPTER_API_TOKENS
+#   ADAPTER_CA_FILE               the CA of its HTTPS certificate, unless the
+#                                 system trusts it already
+#   ADAPTER_CLIENT_CERT_FILE, ADAPTER_CLIENT_KEY_FILE
+#                                 a client certificate and its key
+# /health is asked for without a token or a client certificate.
 # Leaves the twin as it found it, unless a step fails half way.
 set -euo pipefail
 
@@ -18,6 +24,14 @@ if [[ -n "${ADAPTER_TOKEN:-}" ]]; then
   auth=(-H "Authorization: Bearer ${ADAPTER_TOKEN}")
 fi
 
+tls=()
+if [[ -n "${ADAPTER_CA_FILE:-}" ]]; then
+  tls=(--cacert "$ADAPTER_CA_FILE")
+fi
+if [[ -n "${ADAPTER_CLIENT_CERT_FILE:-}" ]]; then
+  auth+=(--cert "$ADAPTER_CLIENT_CERT_FILE" --key "${ADAPTER_CLIENT_KEY_FILE:?is not set}")
+fi
+
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "--- $*"; }
 
@@ -26,7 +40,7 @@ call() {
   local expect="$1"; shift
   local out status
   out="$(mktemp)"
-  status="$(curl -sS -o "$out" -w '%{http_code}' ${auth[@]+"${auth[@]}"} \
+  status="$(curl -sS -o "$out" -w '%{http_code}' ${tls[@]+"${tls[@]}"} ${auth[@]+"${auth[@]}"} \
     -H "Accept: $json" "$@")" || { rm -f "$out"; fail "curl $*"; }
   if [[ "$status" != "$expect" ]]; then
     echo "HTTP $status (expected $expect) for: $*" >&2
@@ -42,10 +56,13 @@ py() { python3 -c "$1"; }
 
 step "health"
 for _ in $(seq 1 60); do
-  if health="$(curl -fsS "$url/health" 2>/dev/null)"; then break; fi
+  if health="$(curl -fsS ${tls[@]+"${tls[@]}"} "$url/health" 2>&1)"; then break; fi
+  problem="$health" health=""
+  # A certificate that curl does not trust will not become trusted.
+  [[ "$problem" == *"(60)"* ]] && break
   sleep 1
 done
-[[ -n "${health:-}" ]] || fail "no adapter at $url"
+[[ -n "${health:-}" ]] || fail "no adapter at $url: $problem"
 echo "$health"
 echo "$health" | py 'import json,sys; h=json.load(sys.stdin); sys.exit(0 if h["twin-reachable"] else 1)' \
   || fail "the adapter does not reach its twin"

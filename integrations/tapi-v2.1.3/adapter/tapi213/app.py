@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -49,6 +49,7 @@ from tapi213.errors import YANG_JSON, RestconfError, not_found, protocol_error
 from tapi213.notifications import NotificationStore
 from tapi213.rpcs import Rpcs
 from tapi213.schema import Node, Schema, schema
+from tapi213.tls import CERTIFICATE_USERNAME, SettingsError, TlsSettings
 from tapi213.twin import TwinAuthError, TwinClient, TwinUnavailableError
 
 log = logging.getLogger("tapi213")
@@ -76,6 +77,11 @@ class Settings:
     poll_seconds: float = 5.0
     http_timeout: float = 120.0
     log_level: str = "INFO"
+    tls: TlsSettings | None = None
+
+    @property
+    def client_certificates(self) -> bool:
+        return self.tls is not None and self.tls.client_ca_file is not None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -88,6 +94,7 @@ class Settings:
             poll_seconds=float(os.getenv("ADAPTER_POLL_SECONDS", "5")),
             http_timeout=float(os.getenv("ADAPTER_HTTP_TIMEOUT", "120")),
             log_level=os.getenv("ADAPTER_LOG_LEVEL", "INFO").upper(),
+            tls=TlsSettings.from_env(),
         )
 
     def __repr__(self) -> str:
@@ -96,7 +103,7 @@ class Settings:
             f"Settings(twin_base_url={self.twin_base_url!r}, twin_token={'set' if self.twin_token else None}, "
             f"api_tokens={len(self.api_tokens)}, cache_seconds={self.cache_seconds}, "
             f"poll_seconds={self.poll_seconds}, http_timeout={self.http_timeout}, "
-            f"log_level={self.log_level!r})"
+            f"log_level={self.log_level!r}, tls={self.tls!r})"
         )
 
 
@@ -342,26 +349,70 @@ def read_outcome(request: Request, tag: str, modified: float) -> Response | None
     return None
 
 
-# -- authentication (opt-in) -----------------------------------------------------------------
+# -- authentication (opt-in, RFC 8040 §2.5) ---------------------------------------------------
 
 
-def authorized(request: Request, tokens: tuple[str, ...]) -> bool:
-    """Whether a request presents one of ``tokens``: as a bearer token, or as
-    the password of HTTP Basic authentication (TeraFlowSDN's transport_api
-    driver sends a username and a password)."""
+@dataclass(frozen=True)
+class Client:
+    """An authenticated client: the mechanism, and the RESTCONF username it
+    provided. A bearer token provides none (RFC 6750)."""
+
+    mechanism: str
+    username: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.username!r} ({self.mechanism})" if self.username else f"a client with a {self.mechanism}"
+
+
+def token_client(request: Request, tokens: tuple[str, ...]) -> Client | None:
+    """The client of a request that presents one of ``tokens``: as a bearer
+    token, or as the password of HTTP Basic authentication (TeraFlowSDN's
+    transport_api driver sends a username and a password)."""
     header = request.headers.get("authorization", "")
     scheme, _, credentials = header.partition(" ")
     presented: str | None = None
+    client = Client("bearer token")
     if scheme.lower() == "bearer":
         presented = credentials.strip()
     elif scheme.lower() == "basic":
         try:
-            presented = base64.b64decode(credentials.strip(), validate=True).decode().partition(":")[2]
+            username, _, presented = base64.b64decode(credentials.strip(), validate=True).decode().partition(":")
+            client = Client("HTTP Basic token", username or None)
         except (ValueError, UnicodeDecodeError):
             presented = None
     if not presented:
-        return False
-    return any(hmac.compare_digest(presented.encode(), t.encode()) for t in tokens)
+        return None
+    if any(hmac.compare_digest(presented.encode(), t.encode()) for t in tokens):
+        return client
+    return None
+
+
+def certificate_client(request: Request) -> Client | None:
+    """The client of a connection that presented a verified certificate. The
+    server's protocol class put its username in the scope
+    (``tls.client_certificate_protocol``). No header is evidence of a
+    certificate."""
+    username = request.scope.get("state", {}).get(CERTIFICATE_USERNAME)
+    return Client("client certificate", username) if username is not None else None
+
+
+def challenge(settings: Settings) -> RestconfError:
+    """The ``401`` of a request without valid credentials. Its
+    ``WWW-Authenticate`` is mandatory (RFC 9110 §15.5.2), but no registered
+    scheme stands for a TLS client certificate, hence a name of its own when
+    only a certificate would do."""
+    accepted = []
+    if settings.client_certificates:
+        accepted.append("a TLS client certificate")
+    if settings.api_tokens:
+        accepted.append("a bearer token, or Basic with the token as password")
+        schemes = 'Bearer realm="tapi-v2.1.3", Basic realm="tapi-v2.1.3"'
+    else:
+        schemes = 'ClientCertificate realm="tapi-v2.1.3"'
+    return protocol_error(
+        401, "access-denied", f"this adapter requires credentials: {', or '.join(accepted)}",
+        headers={"WWW-Authenticate": schemes},
+    )
 
 
 # -- the application ------------------------------------------------------------------------------
@@ -379,7 +430,15 @@ def _configure_logging(level: str) -> None:
 
 
 def create_app(settings: Settings | None = None, *, twin: TwinClient | None = None) -> FastAPI:
-    settings = settings or Settings.from_env()
+    """The adapter's ASGI application. Without ``settings`` it is the factory
+    of a plain uvicorn command line, which would serve HTTP whatever
+    ``ADAPTER_TLS_*`` asks for, so it refuses to start then."""
+    if settings is None:
+        settings = Settings.from_env()
+        if settings.tls is not None:
+            raise SettingsError("ADAPTER_TLS_CERT_FILE is set: start the adapter with `python -m tapi213` to serve HTTPS")
+    mechanisms = (["client certificate"] if settings.client_certificates else []) + (
+        ["token"] if settings.api_tokens else [])
     _configure_logging(settings.log_level)
     s = schema()
 
@@ -397,9 +456,9 @@ def create_app(settings: Settings | None = None, *, twin: TwinClient | None = No
         app.state.rpcs = Rpcs(s, datastore)
         poller = asyncio.create_task(_poll(datastore, store, settings.poll_seconds))
         log.info(
-            "T-API v2.1.3 adapter up; twin=%s twin-credentials=%s client-authentication=%s",
+            "T-API v2.1.3 adapter up; twin=%s twin-credentials=%s transport=%s client-authentication=%s",
             settings.twin_base_url, "bearer token" if settings.twin_token else "none",
-            "on" if settings.api_tokens else "off",
+            "https" if settings.tls else "http", " or ".join(mechanisms) or "off",
         )
         try:
             yield
@@ -417,16 +476,20 @@ def create_app(settings: Settings | None = None, *, twin: TwinClient | None = No
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next: Any) -> Response:
-        """Opt-in: with ``ADAPTER_API_TOKENS`` set, every request but
-        ``/health`` presents one of them."""
-        if settings.api_tokens and request.url.path != "/health" and not authorized(request, settings.api_tokens):
-            error = protocol_error(
-                401, "access-denied",
-                "this adapter requires credentials: a bearer token, or Basic with the token as password",
-                headers={"WWW-Authenticate": 'Bearer realm="tapi-v2.1.3", Basic realm="tapi-v2.1.3"'},
-            )
-            return error.response(head=request.method == "HEAD")
-        response: Response = await call_next(request)
+        """Opt-in: with ``ADAPTER_TLS_CLIENT_CA_FILE`` or
+        ``ADAPTER_API_TOKENS`` set, every request but ``/health`` comes from a
+        client with a certificate or a token, whichever of them is set up."""
+        if not mechanisms or request.scope["path"] == "/health":
+            response: Response = await call_next(request)
+            return response
+        client = certificate_client(request) if settings.client_certificates else None
+        client = client or token_client(request, settings.api_tokens)
+        if client is None:
+            return challenge(settings).response(head=request.method == "HEAD")
+        response = await call_next(request)
+        if request.method in UNSAFE:
+            path = quote(request.scope["path"], safe="/:=,")
+            log.info("%s %s by %s: %d", request.method, path, client, response.status_code)
         return response
 
     async def restconf_error(request: Request, exc: Exception) -> Response:

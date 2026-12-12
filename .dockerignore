@@ -10,6 +10,7 @@ venv/
 .env
 .env.*
 docker/prometheus.token
+integrations/tapi-v2.1.3/pki/
 
 # React frontend — the image is backend-only.
 twinlight-ui/

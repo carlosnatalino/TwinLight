@@ -8,8 +8,9 @@
 FROM python:3.12-slim
 
 # A long-running server that needs no privilege, and writes nothing to disk:
-# the files below stay root-owned and read-only to it.
-RUN useradd --create-home --shell /usr/sbin/nologin adapter
+# the files below stay root-owned and read-only to it. Its uid is the one that
+# must be able to read a mounted TLS key (../README.md § HTTPS).
+RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin adapter
 
 WORKDIR /app
 
@@ -23,15 +24,17 @@ USER adapter
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TWIN_BASE_URL=http://twin:8080 \
+    ADAPTER_HOST=0.0.0.0 \
     ADAPTER_PORT=8213
 
 EXPOSE 8213
 
 # /health answers 200 while the adapter runs; its body says whether the twin
 # is reachable ("status": "ok" or "degraded"), which the container's health
-# does not depend on: a twin restart must not restart the adapter.
+# does not depend on: a twin restart must not restart the adapter. It is open
+# to a client without credentials, over HTTPS and with client certificates too.
 HEALTHCHECK --interval=10s --timeout=5s --retries=6 --start-period=10s \
-    CMD python -c "import os,sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ['ADAPTER_PORT'], timeout=4).status == 200 else 1)"
+    CMD ["python", "-m", "tapi213.healthcheck"]
 
-# A factory: the settings are read from the environment when the server starts.
-CMD ["sh", "-c", "exec uvicorn tapi213.app:create_app --factory --host 0.0.0.0 --port \"$ADAPTER_PORT\" --proxy-headers --no-server-header"]
+# HTTP, or HTTPS with the ADAPTER_TLS_* settings (tapi213/__main__.py).
+CMD ["python", "-m", "tapi213"]

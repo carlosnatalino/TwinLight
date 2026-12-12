@@ -167,6 +167,8 @@ celerybeat.pid
 .envrc
 # Prometheus's copy of a TwinLight API token (see docker/prometheus.yml).
 docker/prometheus.token
+# The T-API v2.1.3 adapter's development PKI (its scripts/dev-pki.sh).
+integrations/tapi-v2.1.3/pki/
 .venv
 env/
 venv/

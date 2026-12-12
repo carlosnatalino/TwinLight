@@ -16,11 +16,24 @@
 #                            (default: the host's port 8080)
 #   TWINLIGHT_API_TOKEN      the token the adapter presents to the twin, when
 #                            the twin has TWINLIGHT_API_TOKENS set
-#   ADAPTER_API_TOKENS       tokens the adapter requires of its own clients
-#                            (comma-separated; unset: no authentication)
+#   ADAPTER_API_TOKENS       tokens the adapter accepts from its own clients
+#                            (comma-separated)
+#   ADAPTER_TLS_CERT_FILE, ADAPTER_TLS_KEY_FILE
+#                            the server's certificate and key: serve HTTPS
+#                            only (unset: plain HTTP)
+#   ADAPTER_TLS_CLIENT_CA_FILE
+#                            the CA(s) of the client certificates to accept
+#   ADAPTER_TLS_CERT_TO_NAME how a client certificate becomes a username
+#   TAPI213_ADAPTER_USER     the uid[:gid] the adapter runs as (default: the
+#                            image's, 1000), which must be able to read the key
 #   TAPI213_ADAPTER_BIND     the host address the port is published on
 #                            (default 127.0.0.1: this host only)
 #   TAPI213_ADAPTER_PORT     the host port (default 8213)
+#
+# The three files are named by their paths on the host, absolute or relative
+# to this file's directory. Each is mounted read-only, on its own, so nothing
+# else beside it (a CA's key, say) enters the container. Without tokens and
+# without a client CA the adapter authenticates nobody.
 #
 # To join the twin's compose network instead of going through the host, set
 # TWIN_BASE_URL=http://twin:8080 and add the network (README.md § Running).
@@ -37,6 +50,11 @@ services:
       TWIN_BASE_URL: ${TWIN_BASE_URL:-http://host.docker.internal:8080}
       TWINLIGHT_API_TOKEN: ${TWINLIGHT_API_TOKEN:-}
       ADAPTER_API_TOKENS: ${ADAPTER_API_TOKENS:-}
+      # Where the files are mounted (volumes, below), when they are named.
+      ADAPTER_TLS_CERT_FILE: ${ADAPTER_TLS_CERT_FILE:+/run/tapi213/server.crt}
+      ADAPTER_TLS_KEY_FILE: ${ADAPTER_TLS_KEY_FILE:+/run/tapi213/server.key}
+      ADAPTER_TLS_CLIENT_CA_FILE: ${ADAPTER_TLS_CLIENT_CA_FILE:+/run/tapi213/client-ca.crt}
+      ADAPTER_TLS_CERT_TO_NAME: ${ADAPTER_TLS_CERT_TO_NAME:-}
       ADAPTER_POLL_SECONDS: ${ADAPTER_POLL_SECONDS:-5}
       ADAPTER_CACHE_SECONDS: ${ADAPTER_CACHE_SECONDS:-1}
       ADAPTER_HTTP_TIMEOUT: ${ADAPTER_HTTP_TIMEOUT:-120}
@@ -47,6 +65,26 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "${TAPI213_ADAPTER_BIND:-127.0.0.1}:${TAPI213_ADAPTER_PORT:-8213}:8213"
+    # A file that is not named is /dev/null, and its setting above is empty.
+    # A path that does not exist is an error: Docker would otherwise make a
+    # directory there.
+    volumes:
+      - type: bind
+        source: ${ADAPTER_TLS_CERT_FILE:-/dev/null}
+        target: /run/tapi213/server.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${ADAPTER_TLS_KEY_FILE:-/dev/null}
+        target: /run/tapi213/server.key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${ADAPTER_TLS_CLIENT_CA_FILE:-/dev/null}
+        target: /run/tapi213/client-ca.crt
+        read_only: true
+        bind: {create_host_path: false}
+    user: ${TAPI213_ADAPTER_USER:-adapter}
     # It writes nothing and needs no privilege.
     read_only: true
     cap_drop: [ALL]
