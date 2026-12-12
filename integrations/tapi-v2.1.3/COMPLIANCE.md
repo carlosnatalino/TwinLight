@@ -98,8 +98,10 @@ entry is visible to clients of the twin's own v2.6.0 interface.
 ## 5. Connectivity services
 
 A connectivity service is one lightpath of the twin (`UNIDIRECTIONAL`, the
-default) or two lightpaths on the same channel, one each way
-(`BIDIRECTIONAL`). The following members are implemented.
+default) or two lightpaths, one each way (`BIDIRECTIONAL`). Both get the
+channel the service names. When it names none, the twin assigns each the first
+free channel of its own direction: the same one, unless one direction is
+busier than the other. The following members are implemented.
 
 | v2.1.3 member | Meaning in the twin |
 |---|---|
@@ -114,10 +116,36 @@ default) or two lightpaths on the same channel, one each way
 | `media-channel-…-spec/mc-config/spectrum` (MHz) | The media channel (Hz). The twin's grid has its slot edges at 190.696875 THz + n × 6.25 GHz. |
 | `otsia-` and `mca-…-spec` | As their single-signal counterparts, with `number-of-otsi` or `number-of-mc` 1 |
 | `requested-capacity` in TBPS, GBPS, MBPS, KBPS | The least dense format that carries the rate: DP-QPSK 100 Gb/s, DP-16QAM 200 Gb/s, DP-64QAM 300 Gb/s |
-| `requested-capacity` in GHz or MHz | The width of the media channel, which must equal the `mc-config/spectrum` requested |
+| `requested-capacity` in GHz or MHz | The width of the media channel. Alone, the least width, and the twin chooses the band (see below). With an `mc-config/spectrum`, exactly the width of that. |
 | `route-objective-function` | `MIN_WORK_ROUTE_LATENCY`, the twin's ranking (shortest fibre first) |
 | `is-exclusive` | `true`: the twin's spectrum assignment is always exclusive |
 | `include-link`, `exclude-link`, `include-node`, `exclude-node` | The lightpath's topology constraint, mirrored for the reverse lightpath |
+
+**A width without a band.** ONF TR-547 v1.1 §6.2.12, use case 2c, constrains
+the spectrum of a service in one of two ways: the explicit band, or the
+capacity, "used to implicitly define the spectrum band" with the
+`requested-capacity` of the service. The twin has no such request. It gives a
+format one width of media channel: its channel spacing in whole slots, plus the
+guard band. With the example configurations that is 50 GHz + 6.25 GHz =
+56.25 GHz for every format.
+
+- A width up to that is admitted, as a rate is. The twin chooses the band. The
+  configuration reads back as it was sent (50 GHz), and the CEPs report the
+  band the lightpath occupies (56.25 GHz).
+- A wider one gets `400 invalid-value`, and the message names the width
+  available. A width of 0 gets `400 invalid-value` too. Nothing is written to
+  the twin.
+- TR-547 requires GHz. The value is a uint64, so a width that is not a whole
+  number of GHz can only be sent in MHz, which the adapter accepts too.
+- TR-547 makes the two ways mutually exclusive. The adapter accepts both
+  together when they agree, and answers `400` when they do not.
+
+The adapter reads what the width follows from in the twin's
+`/transparent/data` (`Config/rmsa/default_guardband_slots`,
+`Config/spectrum/slot_width_ghz` and the `spacing_ghz` of each format in
+`ModulationList`) for each such request, because the guard band can change
+while the twin runs. When a twin does not report them, a width without a band
+gets `501 operation-not-supported`, and the band has to be named.
 
 Every other configuration member gets `501 operation-not-supported`, with
 its path. These include the resilience constraints, `diversity-exclusion`,
@@ -150,7 +178,8 @@ routing and topology constraints as a connectivity service.
 gives them new UUIDs. `delete-p-2-p-path` deletes the service that holds the
 path. `objective-function` and `optimization-constraint` are accepted with
 their `local-id` and `name` only, because the twin has no objective of its own
-to set.
+to set. v2.1.3 has no `requested-capacity` in path computation. The `capacity`
+of an end point gets `501`, as it does on a connectivity service.
 
 ## 7. Notifications
 
@@ -242,8 +271,15 @@ other resource, so a bearer token works there too.
 
 ## TeraFlowSDN
 
-TeraFlowSDN's `transport_api` driver (`develop`,
-`src/device/service/drivers/transport_api/`) builds its requests in three
+ETSI TeraFlowSDN merge request !524 makes TFS's `transport_api` driver send
+standard v2.1.3 requests, with the driver's credentials, and report an error
+status as a failure. The adapter provisions them. They include the default of
+TFS's service handler, a `requested-capacity` of 50 GHz without a band (§ 5,
+`tests/test_width.py`). The rest of this section is about the driver without
+that merge request.
+
+On TFS's `develop` branch, the driver
+(`src/device/service/drivers/transport_api/`) builds its requests in three
 places, and none of them is v2.1.3. The adapter refuses each with a `400`
 that names the member at fault. `tests/test_tfs.py` reproduces each request,
 checks each deviation separately, and checks that the standard form is

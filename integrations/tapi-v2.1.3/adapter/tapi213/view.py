@@ -21,7 +21,7 @@ What comes from where:
     two connections. Each lightpath with a route is a connection: its end
     points, its route through every node edge point it crosses, and one
     lower connection per ROADM it crosses, from the route the twin admitted
-    it on (``/internal/services/{uuid}``, the one read beyond T-API).
+    it on (``/internal/services/{uuid}``, a read beyond T-API).
 ``path-computation-context``
     the twin's path computation services and their paths.
 ``notification-context``

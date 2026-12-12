@@ -3,7 +3,7 @@
 The twin provisions lightpaths: one way, one channel, one media channel, from
 a source SIP to a sink SIP. A v2.1.3 connectivity-service is one lightpath
 (``connectivity-direction`` UNIDIRECTIONAL, the default) or two
-(BIDIRECTIONAL: the second runs the other way, on the same channel). What
+(BIDIRECTIONAL: the second runs the other way, with the same request). What
 :func:`to_twin` makes of each configuration member:
 
 ==============================================  ================================
@@ -29,9 +29,13 @@ v2.1.3                                          the twin (v2.6.0)
                                                 constraint``
 ``requested-capacity`` in b/s                   the least dense format that
                                                 carries it (``FORMAT_RATES``)
-``requested-capacity`` in GHz or MHz            the width of the media channel
-                                                ``mc-config`` asks for, which
-                                                it must equal
+``requested-capacity`` in GHz or MHz            the least width of the media
+                                                channel, whose band the twin
+                                                chooses (TR-547 v1.1 §6.2.12,
+                                                use case 2c, "capacity
+                                                constraints"); with an
+                                                ``mc-config/spectrum``, the
+                                                width of that, exactly
 ``route-objective-function``                    MIN_WORK_ROUTE_LATENCY (what
                                                 the twin's ranking does)
 ``is-exclusive``                                true (the twin's spectrum is
@@ -255,6 +259,11 @@ def group(twin_services: list[dict[str, Any]], builder: Builder) -> list[Group]:
             _matches(want, have) for want, have in zip(expected, lightpaths, strict=True)
         ):
             continue
+        # The twin's entry does not hold the width it was admitted for, so
+        # what it runs is compared with it.
+        asked = requested_width_mhz(config, svc["uuid"])
+        if asked is not None and not all(_as_wide_as(asked, channel_of(lp)) for lp in lightpaths):
+            continue
         groups[svc["uuid"]] = Group(svc["uuid"], visible_names(svc), config, lightpaths)
         claimed.update(lp["uuid"] for lp in lightpaths)
     out = []
@@ -287,6 +296,12 @@ def _matches(want: Any, have: Any) -> bool:
             return True
         return [_scalar(w) for w in want] == [_scalar(h) for h in have]
     return bool(_scalar(want) == _scalar(have))
+
+
+def _as_wide_as(mhz: int, channel: Channel) -> bool:
+    if channel.spectrum_hz is None:
+        return True
+    return channel.spectrum_hz[1] - channel.spectrum_hz[0] >= int(ph.mhz_to_hz(mhz))
 
 
 def _scalar(value: Any) -> Any:
@@ -658,12 +673,58 @@ def _requested_rate(capacity: dict[str, Any], path: str) -> tuple[int | None, in
     if unit in _RATE_UNITS:
         return int(value) * _RATE_UNITS[unit], None
     if unit in _SPECTRAL_UNITS:
+        if int(value) == 0:
+            raise _invalid(f"{path}/total-size/value", "a media channel has a width: 0 is none")
         return None, int(value) * _SPECTRAL_UNITS[unit]
     raise _invalid(
         f"{path}/total-size/unit",
         f"{unit} is a size; a lightpath's capacity is a rate (TBPS, GBPS, MBPS, KBPS) "
         "or a width (GHz, MHz)",
     )
+
+
+def requested_width_mhz(config: dict[str, Any], uuid: str) -> int | None:
+    """The width a service's requested-capacity asks of its media channel."""
+    capacity = config.get("requested-capacity")
+    return _requested_rate(capacity, f"{SERVICE_PATH}[uuid='{uuid}']/requested-capacity")[1] if capacity else None
+
+
+def check_width(
+    config: dict[str, Any], uuid: str, lightpaths: list[dict[str, Any]], widths: dict[str, int] | None,
+) -> None:
+    """Refuse a service whose requested-capacity is wider than the media
+    channel the twin would give it (TR-547 v1.1 §6.2.12, use case 2c).
+
+    ``lightpaths`` are :func:`to_twin`'s for ``config``. ``widths`` is the
+    media channel of each of the twin's formats, in Hz, or None when the twin
+    does not report it (``TwinClient.media_channel_widths``). Without a
+    modulation in the request the twin chooses the format, so each one it may
+    choose must be wide enough.
+    """
+    asked = requested_width_mhz(config, uuid)
+    if asked is None:
+        return
+    path = f"{SERVICE_PATH}[uuid='{uuid}']/requested-capacity"
+    modulation = channel_of(lightpaths[0]).modulation
+    if widths is not None and modulation is not None:
+        widths = {m: w for m, w in widths.items() if m == modulation}
+    if not widths:
+        raise unsupported(
+            "a requested-capacity in GHz or MHz lets the twin choose the media channel, but this "
+            "twin does not report how wide its media channels are; name the channel itself, in an "
+            "end point's mc-config/spectrum",
+            path,
+        )
+    if min(widths.values()) < int(ph.mhz_to_hz(asked)):
+        by_format = {ph.MT_TO_FORMAT.get(m, m): f"{ph.hz_to_mhz(w)} MHz" for m, w in widths.items()}
+        available = (
+            by_format.popitem()[1] if len(set(by_format.values())) == 1
+            else ", ".join(f"{w} with {fmt}" for fmt, w in by_format.items())
+        )
+        raise _invalid(
+            path,
+            f"requested-capacity is {asked} MHz wide, but a media channel of the twin is {available} wide",
+        )
 
 
 def _format_for_rate(rate: int, modulation: str | None, path: str) -> str:
@@ -806,6 +867,9 @@ def to_twin(
     """The twin's lightpath entries (v2.6.0) for a v2.1.3 connectivity-service
     configuration (canonical RFC 7951, without ``uuid`` and ``name``).
 
+    A width without a spectrum is not in them: the twin has no such request,
+    and :func:`check_width` compares it with the channel the twin gives.
+
     Raises:
         RestconfError: 501 for a member the twin does not implement, 400 for
             a value no lightpath can have.
@@ -843,13 +907,7 @@ def to_twin(
     rate, width = _requested_rate(capacity, f"{path}/requested-capacity") if capacity else (None, None)
     if rate is not None:
         channel.modulation = _format_for_rate(rate, channel.modulation, f"{path}/requested-capacity")
-    if width is not None:
-        if channel.spectrum_mhz is None:
-            raise unsupported(
-                "a requested-capacity in GHz or MHz is the width of the media channel; the twin "
-                "needs the channel itself, in an end point's mc-config/spectrum",
-                f"{path}/requested-capacity",
-            )
+    if width is not None and channel.spectrum_mhz is not None:
         asked = channel.spectrum_mhz[1] - channel.spectrum_mhz[0]
         if asked != width:
             raise _invalid(

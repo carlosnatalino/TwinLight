@@ -2,9 +2,13 @@
 
 The twin is read through its public T-API v2.6.0 RESTCONF datastore, found
 from its host-meta (RFC 6415, RFC 8040 §3.1) like any RESTCONF client
-finds a server. One proprietary resource is read besides:
-``/internal/services/{uuid}``, the route a lightpath was admitted on, which
-T-API v2.6.0 does not publish and v2.1.3's ``connection`` objects need.
+finds a server. Two things T-API v2.6.0 does not publish are read besides:
+
+* ``/internal/services/{uuid}``, the route a lightpath was admitted on, which
+  v2.1.3's ``connection`` objects need;
+* from ``/transparent/data``, what the width of a media channel follows from
+  (``TwinClient.media_channel_widths``), read for a write that asks for a
+  width and leaves the band to the twin.
 
 Every write is one ``PUT`` of the twin's ``tapi-common:context`` with
 ``If-Match``: the twin applies it all or nothing and keeps each entry sent
@@ -18,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -25,6 +30,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+
+from tapi213.photonic import FORMAT_TO_MT
 
 log = logging.getLogger("tapi213.twin")
 
@@ -211,6 +218,50 @@ class TwinClient:
             del self._routes[old]
         self._routes[key] = hops
         return hops
+
+    async def media_channel_widths(self) -> dict[str, int] | None:
+        """The width in Hz of the media channel the twin gives each of its
+        formats (by their v2.6.0 identities), or None if it does not report
+        what that follows from.
+
+        The twin rounds a format's channel spacing up to whole slots and adds
+        its guard band (``rmsa.default_guardband_slots``). Read for each write
+        that needs it, as the guard band can be changed while the twin runs.
+        """
+        guard, slot, formats = await asyncio.gather(*(
+            self._transparent(*path) for path in (
+                ("Config", "rmsa", "default_guardband_slots"),
+                ("Config", "spectrum", "slot_width_ghz"),
+                ("ModulationList",),
+            )
+        ))
+        try:
+            slot_hz = round(slot * 1e9)
+            return {
+                FORMAT_TO_MT.get(name, name): (
+                    max(1, math.ceil(mode["spacing_ghz"] * 1e9 / slot_hz)) + guard
+                ) * slot_hz
+                for name, mode in formats.items()
+            } or None
+        except (TypeError, AttributeError, KeyError, ZeroDivisionError):
+            return None
+
+    async def _transparent(self, *path: str) -> Any:
+        """A node of the twin's transparent data tree, or None."""
+        response = await self._request(
+            "GET", "/transparent/data/" + "/".join(path), headers={"Accept": "application/json"},
+        )
+        if response.status_code >= 500:
+            raise TwinUnavailableError(f"GET {response.url.path}: HTTP {response.status_code}")
+        if response.status_code >= 400:
+            return None
+        try:
+            node = response.json()["twinlight-transparent:data"]
+            for name in path:
+                node = node[name]
+        except (ValueError, KeyError, TypeError):
+            return None
+        return node
 
     async def snapshot(self) -> Snapshot:
         """The twin's state, read again once the cached read is older than

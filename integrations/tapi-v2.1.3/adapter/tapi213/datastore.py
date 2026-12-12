@@ -79,6 +79,9 @@ class _Plan:
     add_pcs: list[dict[str, Any]] = field(default_factory=list)
     new_pcs: set[str] = field(default_factory=set)
     subscriptions: list[dict[str, Any]] | None = None
+    #: Services that ask for a media channel's width and not for its band:
+    #: their configuration, UUID and lightpaths, for ``services.check_width``.
+    widths: list[tuple[dict[str, Any], str, list[dict[str, Any]]]] = field(default_factory=list)
 
     @property
     def touches_twin(self) -> bool:
@@ -138,6 +141,10 @@ class Datastore:
                     check(current, exists)
                 new_config, created = apply(self.schema, current.config, method, target, body)
                 plan = self.plan(current, new_config)
+                if plan.widths:
+                    available = await self.twin.media_channel_widths()
+                    for config, uuid, lightpaths in plan.widths:
+                        services.check_width(config, uuid, lightpaths, available)
                 try:
                     await self.commit(current, plan)
                 except TwinConflictError:
@@ -185,6 +192,11 @@ class Datastore:
             config = {k: v for k, v in entry.items() if k not in ("uuid", "name")}
             lightpaths = services.to_twin(config, uuid, entry.get("name", []), current.builder)
             self._check_uuids_free(current, lightpaths, groups.get(uuid))
+            if (
+                services.requested_width_mhz(config, uuid) is not None
+                and services.channel_of(lightpaths[0]).spectrum_hz is None
+            ):
+                plan.widths.append((config, uuid, lightpaths))
             if old is not None:
                 plan.drop_services.update(lp["uuid"] for lp in groups[uuid].lightpaths)
             else:

@@ -5,24 +5,28 @@ TwinLight twin, which speaks T-API v2.6.0. It exists for ETSI TeraFlowSDN
 (TFS), whose `transport_api` device driver speaks v2.1.3, and serves any other
 v2.1.3 client the same way. It implements the standard and nothing else:
 [COMPLIANCE.md](COMPLIANCE.md) states what it implements, what it refuses
-and why, and the requests TFS sends today that are not v2.1.3 (they are
-refused, with the standard form of each).
+and why, and the requests TFS's `develop` branch sends that are not v2.1.3
+(they are refused, with the standard form of each).
 
 The adapter is a component of its own. It runs in its own container, reaches
 the twin over HTTP only, and keeps no state the twin does not hold, so either
 side restarts without the other. It reads and writes the twin through the
 twin's public T-API v2.6.0 RESTCONF (`/restconf/data/tapi-common:context`,
-one conditional `PUT` per edit). It makes one read beyond T-API,
-`GET /internal/services/{uuid}`, for the route the twin admitted each
-lightpath on, because a v2.1.3 connection reports its route node by node and
-v2.6.0 has no equivalent the twin serves.
+one conditional `PUT` per edit). It makes two reads beyond T-API, for what
+v2.6.0 has no equivalent the twin serves:
+
+- `GET /internal/services/{uuid}`, the route the twin admitted each lightpath
+  on, because a v2.1.3 connection reports its route node by node;
+- `GET /transparent/data/…`, the twin's guard band, slot width and channel
+  spacings, when a service asks for the width of its media channel and not for
+  its band ([COMPLIANCE.md § 5](COMPLIANCE.md#5-connectivity-services)).
 
 ```
 TeraFlowSDN / v2.1.3 client
         │  RESTCONF, T-API v2.1.3            port 8213
         ▼
 tapi213 adapter (this directory)
-        │  RESTCONF, T-API v2.6.0  +  GET /internal/services/{uuid}
+        │  RESTCONF, T-API v2.6.0  +  GET /internal/services/{uuid}, /transparent/data
         ▼
 TwinLight twin                                port 8080
 ```
@@ -252,8 +256,16 @@ certificate must name the address TFS uses (`SERVER_SAN`). `scheme`,
 `transport_api` driver has them (ETSI TeraFlowSDN merge request !524). An
 earlier driver sends `username` and `password` only.
 
-TFS's service creation does not work against the adapter as TFS is written
-today. Its three request builders send bodies that are not v2.1.3, and the
+Service creation depends on the TFS release. With ETSI TeraFlowSDN merge
+request !524, TFS sends standard v2.1.3 bodies with the driver's credentials,
+and an error from the adapter fails the TFS service. Its service handler asks
+by default for a 50 GHz media channel without naming a band: the twin chooses
+the band, and its 56.25 GHz media channel (with the example configurations) is
+wide enough. A wider request, such as 75 GHz, gets a `400` with the width
+available.
+
+TFS's `develop` branch, without !524, cannot create services through the
+adapter. Its three request builders send bodies that are not v2.1.3, and the
 adapter refuses them with a `400` that names the member at fault.
 [COMPLIANCE.md § TeraFlowSDN](COMPLIANCE.md#teraflowsdn) lists each deviation
 and its standard form, and `tests/test_tfs.py` holds both. Two of the three

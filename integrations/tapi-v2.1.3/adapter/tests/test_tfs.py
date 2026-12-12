@@ -13,6 +13,8 @@ v2.1.3, and the adapter implements the standard, so each is refused. These
 tests pin every deviation separately, with the error a TFS operator will see,
 and check that the standard request carrying the same intent is provisioned.
 COMPLIANCE.md § TeraFlowSDN lists the same deviations, with the fix for each.
+ETSI merge request !524 makes TFS send the standard form; what its service
+handler asks for by default, a width without a band, is in ``test_width.py``.
 
 TFS's discovery, on the other hand, reads standard data and works as is
 (``test_tfs_reads_the_sips``).

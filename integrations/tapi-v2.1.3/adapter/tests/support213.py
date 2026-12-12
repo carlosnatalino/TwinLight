@@ -70,9 +70,10 @@ class Bridge(httpx.AsyncBaseTransport):
         return httpx.Response(response.status_code, headers=response.headers, content=content)
 
 
-def twin_config(tmp_path: Path, backend: str = "gnpy") -> Any:
+def twin_config(tmp_path: Path, backend: str = "gnpy", **sections: Any) -> Any:
     """A TwinConfig over the routing tests' five-ROADM mesh (transceivers at
-    A, B and C, routes both ways); skips without the twin or GNPy's data."""
+    A, B and C, routes both ways), with other ``sections`` of it as given;
+    skips without the twin or GNPy's data."""
     pytest.importorskip("twinlight.app", reason="the contract tests run against a real twin")
     from twinlight.config import GnpyConfig, TwinConfig
     from twinlight.example_data import find_example_file
@@ -84,6 +85,7 @@ def twin_config(tmp_path: Path, backend: str = "gnpy") -> Any:
         gnpy=GnpyConfig(topology=MESH, equipment=equipment),
         physics={"backend": backend},
         simulation={"snapshot_dir": str(tmp_path / "snapshots")},
+        **sections,
     )
 
 

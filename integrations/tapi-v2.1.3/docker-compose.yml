@@ -1,9 +1,10 @@
 # TwinLight's T-API v2.1.3 adapter, on its own.
 #
 # A separate component: it reaches a running twin over HTTP (the twin's
-# public T-API v2.6.0 RESTCONF, plus /internal/services/{uuid} for routes) and
-# serves T-API v2.1.3 RESTCONF to clients such as ETSI TeraFlowSDN. It does not
-# start a twin, and the twin does not need it.
+# public T-API v2.6.0 RESTCONF, plus /internal/services/{uuid} for routes and
+# /transparent/data for the width of a media channel) and serves T-API v2.1.3
+# RESTCONF to clients such as ETSI TeraFlowSDN. It does not start a twin, and
+# the twin does not need it.
 #
 # Usage, from the repository root, with a twin already up (e.g. the root
 # `docker compose up`, which publishes the twin on port 8080):

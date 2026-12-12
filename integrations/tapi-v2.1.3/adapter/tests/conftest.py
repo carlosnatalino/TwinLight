@@ -10,7 +10,8 @@ Two kinds of test live here:
 
 The contract tests exercise the adapter as the Docker component runs it: its
 ``TwinClient`` speaks HTTP to the twin's public T-API v2.6.0 RESTCONF (and
-``/internal/services/{uuid}`` for routes), here through an in-memory
+``/internal/services/{uuid}`` for routes, and ``/transparent/data`` for the
+width of a media channel), here through an in-memory
 transport instead of a socket.
 
 Run them from the repository root (the root ``pytest`` only collects
