@@ -237,12 +237,15 @@ class ConditionalRequestMiddleware:
                     f"If-Match: the datastore changed; its entity-tag is now "
                     f"{rev.etag('config')} (configuration) or {rev.etag('full')}"
                 )
-        elif exists and (date := _date(scope, b"if-unmodified-since")) is not None:
-            if rev.config.modified_after(date):
-                return (
-                    "If-Unmodified-Since: the configuration was modified at "
-                    f"{_http_date(rev.config.modified)}"
-                )
+        elif (
+            exists
+            and (date := _date(scope, b"if-unmodified-since")) is not None
+            and rev.config.modified_after(date)
+        ):
+            return (
+                "If-Unmodified-Since: the configuration was modified at "
+                f"{_http_date(rev.config.modified)}"
+            )
         if_none_match = _header(scope, b"if-none-match")
         if if_none_match is not None and exists:
             any_tag, tags = _tags(if_none_match)
@@ -329,18 +332,21 @@ class ConditionalRequestMiddleware:
                     f"If-Match: the representation changed; its entity-tag is now {etag}",
                     {"ETag": etag, "Last-Modified": _http_date(validator.modified)},
                 )
-        elif (date := _date(scope, b"if-unmodified-since")) is not None:
-            if validator.modified_after(date) or not unchanged:
-                return _precondition_failed(
-                    f"If-Unmodified-Since: modified at {_http_date(validator.modified)}",
-                    {"ETag": etag, "Last-Modified": _http_date(validator.modified)},
-                )
+        elif (date := _date(scope, b"if-unmodified-since")) is not None and (
+            validator.modified_after(date) or not unchanged
+        ):
+            return _precondition_failed(
+                f"If-Unmodified-Since: modified at {_http_date(validator.modified)}",
+                {"ETag": etag, "Last-Modified": _http_date(validator.modified)},
+            )
         if_none_match = _header(scope, b"if-none-match")
         if if_none_match is not None:
             any_tag, tags = _tags(if_none_match)
             if unchanged and (any_tag or _weak_match(tags, {etag})):
                 return Response(status_code=304, headers={"ETag": etag})
-        elif (date := _date(scope, b"if-modified-since")) is not None:
-            if unchanged and not validator.modified_after(date):
-                return Response(status_code=304, headers={"ETag": etag})
+        elif (
+            (date := _date(scope, b"if-modified-since")) is not None
+            and unchanged and not validator.modified_after(date)
+        ):
+            return Response(status_code=304, headers={"ETag": etag})
         return None
