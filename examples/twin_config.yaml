@@ -31,9 +31,15 @@ gnpy:
 #   gnpy: gnpy 3.x split-step propagation (default; needs gnpy.equipment).
 #   egn:  closed-form GN/EGN model. Self-contained — no extra install
 #         required and works without the gnpy.equipment file.
-# Snapshots taken under one backend cannot be restored under the other.
+# nli_model (egn backend only; override with --nli-model {egn,gn}):
+#   egn:  the GN model with the modulation-format correction of the
+#         cross-channel NLI (default; QPSK neighbours cost less than 64QAM).
+#   gn:   the plain GN model, as GNPy's gn_model_analytic.
+# Snapshots taken under one backend or NLI model cannot be restored under
+# another.
 physics:
   backend: gnpy
+  nli_model: egn
 
 # ---------------------------------------------------------------------------
 # Server configuration

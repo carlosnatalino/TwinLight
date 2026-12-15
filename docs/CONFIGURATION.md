@@ -51,6 +51,7 @@ The topology and equipment files for the shipped examples are provisioned by
 ```yaml
 physics:
   backend: gnpy      # gnpy | egn
+  nli_model: egn     # egn | gn — the egn backend's NLI model
 ```
 
 | Backend | Method | Requires |
@@ -58,9 +59,19 @@ physics:
 | `gnpy` (default) | Split-step propagation over the designed network; the service channel on the equipment library's SI comb | `gnpy.equipment` |
 | `egn` | Closed-form GN/EGN kernel (`physics/egn_kernel.py`) | nothing beyond the topology |
 
-This is a **startup choice**: all baselines in a process come from one backend,
-and a snapshot taken under one backend is refused by the other, because the GSNR
-values would not be comparable.
+| `nli_model` | NLI model of the `egn` backend |
+|-------------|--------------------------------|
+| `egn` (default) | The incoherent GN model with the closed-form modulation-format correction of the cross-channel NLI (Semrau *et al.* 2019, Eq. 15 without ISRS): each lightpath's neighbours cause the NLI their format does, QPSK least, then 16QAM and 64QAM. See [PHYSICS.md § EGN backend](PHYSICS.md#egn-backend) |
+| `gn` | The plain incoherent GN model, which treats every signal as Gaussian: what the backend computed before the correction existed, and what GNPy's `gn_model_analytic` evaluates. With the same line load it matches the `gnpy` backend within 0.05–0.25 dB |
+
+The `gnpy` backend ignores `nli_model`: GNPy has no modulation-format
+correction.
+
+Both are **startup choices**: all baselines in a process come from one backend
+and one NLI model, and a snapshot taken under one is refused by another,
+because the GSNR values would not be comparable. A snapshot from before
+`nli_model` existed was taken with the plain GN model; it restores under
+either, and under `egn` the restore warns that the numbers change.
 
 ## `server` — listening sockets
 
@@ -411,6 +422,7 @@ corresponding YAML field.
 | `--clock-mode`, `--time-scale`, `--auto-snapshot-interval`, `--snapshot-dir` | `simulation.*` |
 | `--k-shortest-paths`, `--qot-margin-db`, `--guardband-slots` | `rmsa.*` |
 | `--physics-backend {gnpy,egn}` | `physics.backend` |
+| `--nli-model {egn,gn}` | `physics.nli_model` |
 | `--num-slots`, `--slot-width-ghz`, `--center-frequency-thz` | `spectrum.*` |
 | `-v` / `-vv`, `--log-level`, `--log-format` | `logging.*` |
 | `--env-file FILE` | — (dotenv file to read `TWINLIGHT_API_TOKENS` and `TWINLIGHT_CORS_ORIGINS` from, instead of `./.env`; see [Authentication](#authentication--api-tokens) and [`server`](#server--listening-sockets)) |
@@ -486,7 +498,7 @@ next OPM read reflects it. Transient and FEC parameters take effect on the next
 OPM sample (the EDFA reservoir's time constants from the next add/drop event);
 RMSA parameters on the next admission.
 
-Everything else — topology, backend, spectrum grid, server, simulation and
-logging settings — is fixed at startup by design: changing it mid-run would make
+Everything else — topology, backend and NLI model, spectrum grid, server,
+simulation and logging settings — is fixed at startup by design: changing it mid-run would make
 measurements taken before and after the change incomparable. The transparent
 controller's `startup` datastore is these files as loaded.

@@ -127,7 +127,8 @@ src/twinlight/
     backend.py             PhysicalBackend Protocol (structural, not inherited)
     gnpy_backend.py        GNPy split-step implementation
     egn_backend.py         Closed-form GN/EGN implementation
-    egn_kernel.py          The GN-model kernel itself (Poggiolini 2014, Carena 2012)
+    egn_kernel.py          The GN-model kernel itself (Poggiolini 2014, Carena 2012) and
+                           its modulation-format correction (Semrau 2019, Poggiolini 2015)
     gnpy_adapter.py        build_gnpy_network(), compute_path_baseline(), OpmBaseline
     element_params.py      Per-element parameter read/write for the /config plane
     modulation.py          ModulationFormat enum and per-format parameters
@@ -269,7 +270,9 @@ with a `Location` naming the new `connectivity-service={uuid}`)
 6. Under a backend whose baselines depend on the line load
    (`backend.uses_line_load`, the EGN backend), the new channel is a
    neighbour of every lightpath sharing a fiber with it: their baselines are
-   recomputed with it lit, and their `operational-state` follows (`DISABLED`
+   recomputed with it lit (at its frequency, symbol rate and power, and with
+   the default `physics.nli_model: egn` its modulation format, through the
+   excess kurtosis `LitChannel` carries), and their `operational-state` follows (`DISABLED`
    below the format's required GSNR). Admission evaluates the candidate with
    the existing lightpaths lit (`_line_load`).
 

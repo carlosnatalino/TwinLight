@@ -191,9 +191,12 @@ and a replacement re-evaluate them inside the request (`_reevaluate`), over a
 line load built once for all of them. Each lightpath's channel in that load is
 memoised in `_lit_channel_memo` and checked against its inputs on every use
 (the allocation and service objects, which are replaced rather than mutated,
-and the launch power and format); the EGN backend memoises each route's
-amplifier bands (never written) and lit fibers (cleared on every cut). Keep
-those properties if you add an input to a lightpath's channel. The reverse index
+and the launch power and format; the format gives the symbol rate and the
+excess kurtosis Φ the modulation-format correction reads); the EGN backend
+memoises each route's amplifier bands (never written) and lit fibers with
+their order along the route (cleared on every cut), which tells the
+correction where a neighbour's light enters a shared stretch. Keep those
+properties if you add an input to a lightpath's channel. The reverse index
 holds the backend's designed UIDs too (`_note_baseline`), since a route's
 UIDs are the topology's as written. A service's `operational-state` is
 derived from its baseline in `get_or_compute_baseline`; T-API reads call
@@ -268,9 +271,12 @@ endpoint reference resolves to a physical element.
 ## Not yet implemented
 
 Soft-decision post-FEC BER (GMI/NGMI are reported, but not mapped through a
-per-code NGMI threshold); multi-band (C-band only); the EGN correction on cross-channel NLI
-(both backends are the plain GN model); the actual line load under the GNPy backend (it
-assumes a full SI comb; EGN uses the lit lightpaths); an event-driven simulation clock;
+per-code NGMI threshold); multi-band (C-band only); the EGN correction beyond the
+cross-channel term (the EGN backend corrects cross-channel NLI for the neighbours'
+modulation format in closed form, Semrau 2019, unless `physics.nli_model: gn`; neither
+backend corrects the self-channel or multi-channel terms, and GNPy is the plain GN model);
+the actual line load under the GNPy backend (it assumes a full SI comb; EGN uses the lit
+lightpaths); an event-driven simulation clock;
 T-API notification, fault and virtual-network modules, and OAM beyond the stream's
 read-only jobs; T-API entity and alarm streams; gNMI Get/Set; TLS and per-token
 authorization scopes (authentication is opt-in and all-or-nothing).
