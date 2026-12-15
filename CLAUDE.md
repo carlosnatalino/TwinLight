@@ -142,8 +142,21 @@ Details that are easy to get wrong and cost a debugging cycle:
 - An amplifier's NF at a given gain is `Edfa._calc_nf(avg=True)` after setting
   `effective_gain` (and `pin_db`/`nch`/`slot_width` for the OpenROADM types);
   the EGN backend uses it on the designed elements so both backends share the
-  equipment model. Designed EDFA objects report `operational.gain_target` /
-  `delta_p` as None; `network_to_json` carries the values.
+  equipment model. That NF is the band average. `_calc_nf()` adds the
+  per-channel `nf_ripple`, and the gain is per channel too
+  (`Edfa._gain_profile`, from `gain_ripple` and `dgt` scaled by
+  `tilt_target`, normalised so that the gain averaged over the carriers *it
+  is given*, at their input powers, is `effective_gain`). `interpol_params(si)` computes both (`nf`, `gprofile`)
+  and may lower `effective_gain` to `p_max`. Only the `advanced_model` types
+  of the bundled library have ripples; a `gain_ripple` of 0 is stored as
+  `[0, 0]`. The EGN backend evaluates them per channel
+  (`egn_backend._gnpy_frequency_response`). Designed EDFA objects report
+  `operational.gain_target` / `delta_p` as None; `network_to_json` carries
+  the values.
+- GNPy's ROADMs equalise a channel's total power, signal plus its ASE and
+  NLI, so after a long route the signal leaves a ROADM below the target by
+  the noise fraction; the EGN backend keeps the signal at the target, which
+  is most of the OSNR residual between the backends.
 - GNPy has no k-shortest-path function. `compute_constrained_path` runs
   `networkx.shortest_simple_paths(network, weight="weight")`, where an edge's
   weight is the length (m) of the fiber it leaves and 0.01 otherwise
@@ -195,7 +208,10 @@ and the launch power and format; the format gives the symbol rate and the
 excess kurtosis Φ the modulation-format correction reads); the EGN backend
 memoises each route's amplifier bands (never written) and lit fibers with
 their order along the route (cleared on every cut), which tells the
-correction where a neighbour's light enters a shared stretch. Keep those
+correction where a neighbour's light enters a shared stretch, and each
+link's plan (`_link_plans`: the reference channel's power walk and, where an
+amplifier varies over frequency, every stage's per-frequency power offset and
+NF ripple), dropped by any write to an element of the link. Keep those
 properties if you add an input to a lightpath's channel. The reverse index
 holds the backend's designed UIDs too (`_note_baseline`), since a route's
 UIDs are the topology's as written. A service's `operational-state` is

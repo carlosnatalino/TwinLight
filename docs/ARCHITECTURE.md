@@ -400,6 +400,7 @@ observe the tentative values; nothing is cached.
 | `_baseline_cache` | service UUID | service deletion, `/config` parameter change (including `/config/parameters` batches), link failure |
 | `_lit_channel_memo` | service UUID | never needs to be: each entry is checked on use against the allocation and service objects it was built from (replaced, never mutated) and the launch power and format; deletion drops the entry to save memory |
 | EGN `_route_bands`, `_route_lit_fibers` | route (UID tuple) | bands: never (equipment models, not runtime-writable); lit fibers: every cut or restore |
+| EGN `_link_plans` | link | any write or revert of an element of the link (`_invalidate`). Holds the reference channel's power at every amplifier and fiber input, each amplifier's operating gain and band-average NF, and, where an amplifier's model varies over frequency, the link profile: each stage's power offset and each amplifier's NF ripple as functions of frequency |
 | `_physical_context_cache` | running revision | any configuration change (every write that bumps the revision: element parameters, redesign, link failure, twin config, restore). Holds the T-API `physical-context` tree, built from each element's UID, kind, `type_variety` and position (`metadata.location`, served as `geolocation`); frozen models and tuples, so no request can change the shared object |
 
 ## Middleware
