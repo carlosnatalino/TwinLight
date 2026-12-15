@@ -326,9 +326,10 @@ class TestEgnAmplifierDesign:
         pytest.skip("no multi-span route found in the topology")
 
     def test_long_routes_agree_with_gnpy(self) -> None:
-        """Over continental routes, with the SI comb lit, EGN stays within
-        0.25 dB of GNPy. The residual is GNPy's frequency dependence (gain
-        and NF ripple, dispersion slope) that EGN evaluates at one frequency."""
+        """Over continental routes, with the SI comb lit, the EGN backend's
+        plain GN model stays within 0.25 dB of GNPy (gn_model_analytic). The
+        residual is GNPy's frequency dependence (gain and NF ripple,
+        dispersion slope) that EGN evaluates at one frequency."""
         import asyncio
 
         def context(backend: str) -> TapiContext:
@@ -338,7 +339,7 @@ class TestEgnAmplifierDesign:
                     equipment=_EXAMPLES / "eqpt_config.json",
                     no_insert_edfas=True,
                 ),
-                physics=PhysicsConfig(backend=backend),
+                physics=PhysicsConfig(backend=backend, nli_model="gn"),
             ))
 
         gnpy, egn = context("gnpy"), context("egn")
@@ -358,21 +359,25 @@ class TestEgnAmplifierDesign:
 
 class TestAgreementWithGnpy:
     """Given the load GNPy assumes — the SI comb fully lit — the EGN backend
-    reproduces GNPy's own propagation: the same amplifiers (boosters
-    included) at the same operating points and noise figures, the same
-    fiber losses, and the same GN-model NLI (gn_model_analytic)."""
+    in GN mode (``physics.nli_model: gn``) reproduces GNPy's own
+    propagation: the same amplifiers (boosters included) at the same
+    operating points and noise figures, the same fiber losses, and the same
+    GN-model NLI (gn_model_analytic)."""
 
     @staticmethod
-    def _contexts(tmp_path) -> tuple[TapiContext, TapiContext]:
+    def _contexts(tmp_path, nli_model: str = "gn") -> tuple[TapiContext, TapiContext]:
         from tests.conftest import _mesh_config
 
         return (TapiContext(_mesh_config(tmp_path, "gnpy")),
-                TapiContext(_mesh_config(tmp_path, "egn")))
+                TapiContext(_mesh_config(tmp_path, "egn", nli_model)))
 
     @staticmethod
-    def _si_load(ctx: TapiContext, path: list[str], centre_hz: float, power_dbm: float):
+    def _si_load(ctx: TapiContext, path: list[str], centre_hz: float, power_dbm: float,
+                 fmt: ModulationFormat = ModulationFormat.DP_QPSK):
+        """The SI comb as lit lightpaths on ``path``, every one in ``fmt``."""
         from twinlight.physics.backend import LitChannel
         from twinlight.physics.channel_plan import line_comb
+        from twinlight.physics.modulation import get_params
 
         comb = line_comb(
             ctx._backend.spectral_defaults, centre_frequency_hz=centre_hz,
@@ -380,7 +385,8 @@ class TestAgreementWithGnpy:
             bands=ctx._backend.amplifier_bands(path),
         )
         return [LitChannel(tuple(path), float(comb.frequency_hz[i]),
-                           float(comb.baud_rate_hz[i]), float(comb.launch_power_dbm[i]))
+                           float(comb.baud_rate_hz[i]), float(comb.launch_power_dbm[i]),
+                           get_params(fmt).excess_kurtosis)
                 for i in comb.neighbours]
 
     @pytest.mark.parametrize(("src", "dst", "centre_hz", "power_dbm"), [
@@ -405,6 +411,45 @@ class TestAgreementWithGnpy:
         assert ours.osnr_ase_db == pytest.approx(ref.osnr_ase_db, abs=0.05)
         assert ours.gsnr_db == pytest.approx(ref.gsnr_db, abs=0.05)
         assert ours.edfa_uids == ref.edfa_uids
+
+    @pytest.mark.parametrize(("src", "dst"), [("trx A", "trx B"), ("trx A", "trx C")])
+    def test_the_corrected_model_departs_from_gnpy_by_the_correction(
+        self, tmp_path, src, dst,
+    ) -> None:
+        """With physics.nli_model: egn (the default) a QAM comb causes less
+        NLI than GNPy's Gaussian-signal model says, by more than the GN-mode
+        residual; QPSK least, then 16QAM and 64QAM. The NLI (1/GSNR − 1/OSNR)
+        stays above 1/6 of the GN model's for every format: the self-channel
+        term is not corrected, and no pump's cross-channel term falls below
+        1 + (5/6)Φ ≥ 1/6 of its GN value."""
+        import asyncio
+
+        from twinlight.physics.modulation import get_params
+
+        gnpy, egn = self._contexts(tmp_path, "egn")
+        _, egn_gn = self._contexts(tmp_path, "gn")
+        channel = {"centre_frequency_hz": 193.1e12, "media_channel_width_hz": 56.25e9,
+                   "launch_power_dbm": 0.0}
+        (g_path,), (e_path,) = gnpy.candidate_paths(src, dst), egn.candidate_paths(src, dst)
+        ref = asyncio.run(gnpy._backend.compute_baseline(g_path, "DP-QPSK", **channel))
+        assert ref is not None
+
+        def nli(ctx: TapiContext, fmt: ModulationFormat) -> tuple[float, float]:
+            baseline = asyncio.run(ctx._backend.compute_baseline(
+                e_path, "DP-QPSK", **channel,
+                line_load=self._si_load(ctx, e_path, 193.1e12, 0.0, fmt),
+            ))
+            assert baseline is not None
+            return baseline.gsnr_db, 10 ** (-baseline.gsnr_db / 10) - 10 ** (-baseline.osnr_ase_db / 10)
+
+        ratios = []
+        for fmt in (ModulationFormat.DP_QPSK, ModulationFormat.DP_16QAM, ModulationFormat.DP_64QAM):
+            gsnr, corrected = nli(egn, fmt)
+            _, plain = nli(egn_gn, fmt)
+            assert gsnr > ref.gsnr_db + 0.05
+            ratios.append(corrected / plain)
+            assert 1 + 5 / 6 * get_params(fmt).excess_kurtosis < corrected / plain < 1.0
+        assert ratios == sorted(ratios)
 
     @pytest.mark.parametrize(("src", "dst"), [("trx A", "trx B"), ("trx A", "trx C")])
     def test_pdl_hinges_match(self, tmp_path, src, dst) -> None:
@@ -484,3 +529,34 @@ class TestDesignedLinks:
         assert booster.gain_db == pytest.approx(link.booster.gain_target_db)
         span_loss = span.con_in_db + span.attenuation_db_per_km * span.length_km + span.con_out_db
         assert preamp.input_dbm == pytest.approx(booster_out - span_loss)
+
+
+class TestCoPropagationRuns:
+    """How the fibers a pump shares with the channel under test split into
+    runs: consecutive along both routes, and un-dispersed only when the run
+    starts at the first fiber of the pump's own route."""
+
+    @staticmethod
+    def _runs(positions: list[tuple[int, int]]) -> list[tuple[list[int], bool]]:
+        from twinlight.physics.egn_backend import _co_propagation_runs, _SharedFiber
+        from twinlight.physics.egn_kernel import FiberSpan, RunFiber
+
+        shared = [
+            _SharedFiber(cut, pump, RunFiber(FiberSpan(1e3 * (cut + 1), 1e-5), 1e-3, 1e-3))
+            for cut, pump in positions
+        ]
+        return [([round(step.span.length_m / 1e3) - 1 for step in run], undispersed)
+                for run, undispersed in _co_propagation_runs(shared)]
+
+    def test_one_stretch_from_the_transmitter(self) -> None:
+        assert self._runs([(0, 0), (1, 1), (2, 2)]) == [([0, 1, 2], True)]
+
+    def test_a_pump_that_joins(self) -> None:
+        assert self._runs([(4, 3), (5, 4)]) == [([4, 5], False)]
+
+    def test_a_gap_on_either_route_starts_a_new_run(self) -> None:
+        assert self._runs([(0, 0), (2, 1)]) == [([0], True), ([2], False)]
+        assert self._runs([(0, 0), (1, 2)]) == [([0], True), ([1], False)]
+
+    def test_nothing_shared(self) -> None:
+        assert self._runs([]) == []

@@ -217,7 +217,7 @@ def gnpy_app(gnpy_twin_config: TwinConfig) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
-def _mesh_config(tmp_path: Path, backend: str) -> TwinConfig:
+def _mesh_config(tmp_path: Path, backend: str, nli_model: str = "egn") -> TwinConfig:
     if _GNPY_EQUIPMENT is None:
         pytest.skip("gnpy is not installed with its example-data equipment library")
     return TwinConfig(
@@ -225,7 +225,7 @@ def _mesh_config(tmp_path: Path, backend: str) -> TwinConfig:
             topology=FIXTURES / "mesh_network.json",
             equipment=_GNPY_EQUIPMENT,
         ),
-        physics={"backend": backend},
+        physics={"backend": backend, "nli_model": nli_model},
         rmsa={"k_shortest_paths": 5},
         simulation={"snapshot_dir": str(tmp_path / "snapshots")},
     )

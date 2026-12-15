@@ -41,6 +41,62 @@ class TestPhysicsConfig:
         with pytest.raises(ValidationError):
             PhysicsConfig(backend="random-walk")  # type: ignore[arg-type]
 
+    def test_nli_model_defaults_to_the_corrected_model(self) -> None:
+        assert PhysicsConfig().nli_model == "egn"
+        assert PhysicsConfig(nli_model="gn").nli_model == "gn"
+
+    def test_unknown_nli_model_rejected_by_pydantic(self) -> None:
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            PhysicsConfig(nli_model="ggn")  # type: ignore[arg-type]
+
+    def test_nli_model_is_not_runtime_mutable(self) -> None:
+        """Startup-only, like physics.backend: a baseline computed before a
+        switch would otherwise sit in the caches next to one after it."""
+        from twinlight.state.twin_overrides import TWIN_ALLOWED, TwinOverrideError, validate
+
+        assert "physics.nli_model" not in TWIN_ALLOWED
+        with pytest.raises(TwinOverrideError, match="not runtime-mutable"):
+            validate({"physics.nli_model": "gn"})
+
+
+class TestNliModelSelection:
+    def _config(self, backend: str, nli_model: str) -> TwinConfig:
+        if _GNPY_EQUIPMENT is None:
+            pytest.skip("gnpy is not installed with its example-data equipment library")
+        return TwinConfig(
+            gnpy=GnpyConfig(
+                topology=FIXTURES / "edfa_example_network.json",
+                equipment=_GNPY_EQUIPMENT,
+            ),
+            physics=PhysicsConfig(backend=backend, nli_model=nli_model),  # type: ignore[arg-type]
+        )
+
+    @pytest.mark.parametrize("nli_model", ["egn", "gn"])
+    def test_the_egn_backend_takes_it(self, nli_model: str) -> None:
+        assert build_backend(self._config("egn", nli_model)).nli_model == nli_model
+
+    def test_the_gnpy_backend_ignores_it(self) -> None:
+        """GNPy has no modulation-format correction: both settings propagate
+        the same comb through the same GNPy model."""
+        import asyncio
+
+        from twinlight.state.context import TapiContext
+
+        def gsnr(nli_model: str) -> float:
+            ctx = TapiContext(self._config("gnpy", nli_model))
+            assert not hasattr(ctx._backend, "nli_model")
+            (path, *_) = ctx.candidate_paths("trx Brest_1", "trx Morlaix_1")
+            baseline = asyncio.run(ctx._backend.compute_baseline(
+                path, "DP-QPSK", centre_frequency_hz=193.1e12, media_channel_width_hz=50e9,
+                launch_power_dbm=0.0,
+            ))
+            assert baseline is not None and baseline.status is None
+            return baseline.gsnr_db
+
+        assert gsnr("egn") == gsnr("gn")
+
 
 class TestBuildBackend:
     def _gnpy_config(self) -> TwinConfig:
@@ -91,3 +147,9 @@ class TestCliOverride:
         # argparse should reject anything outside choices=[gnpy, egn].
         with patch("sys.stderr", new_callable=io.StringIO), pytest.raises(SystemExit):
             load_config(self._argv("--physics-backend", "manakov"))
+
+    def test_nli_model_flag(self) -> None:
+        assert load_config(self._argv()).physics.nli_model == "egn"
+        assert load_config(self._argv("--nli-model", "gn")).physics.nli_model == "gn"
+        with patch("sys.stderr", new_callable=io.StringIO), pytest.raises(SystemExit):
+            load_config(self._argv("--nli-model", "ggn"))
