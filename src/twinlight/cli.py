@@ -145,6 +145,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["gnpy", "egn"],
         help="Propagation engine for QoT baselines (default: gnpy).",
     )
+    physics_group.add_argument(
+        "--nli-model",
+        type=str,
+        default=None,
+        choices=["egn", "gn"],
+        help="NLI model of the egn backend: the GN model with the "
+             "modulation-format correction (egn, default) or without it (gn).",
+    )
 
     # -- Spectrum ---------------------------------------------------------
     spec_group = parser.add_argument_group("Spectrum")
@@ -302,6 +310,8 @@ def _apply_cli_overrides(
     physics = data.setdefault("physics", {})
     if args.physics_backend is not None:
         physics["backend"] = args.physics_backend
+    if args.nli_model is not None:
+        physics["nli_model"] = args.nli_model
 
     # Spectrum
     spec = data.setdefault("spectrum", {})

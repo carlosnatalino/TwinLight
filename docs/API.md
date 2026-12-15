@@ -536,8 +536,8 @@ GSNR is below the format's required GSNR (T-API: "unable to meet the SLA of
 the user"), `ENABLED` otherwise. The admission margin `rmsa.qot_margin_db` is
 not part of the test, since a lightpath that has used up its margin still
 works. The state follows the current QoT: a parameter write, a failure, or,
-under the EGN backend, a lightpath lit or removed on a shared fiber changes
-it. Under EGN a new lightpath is admitted on its own merits even when it
+under the EGN backend, a lightpath lit, removed or replaced (in another
+format, say) on a shared fiber changes it. Under EGN a new lightpath is admitted on its own merits even when it
 pushes a co-propagating one below threshold; that one then reads `DISABLED`.
 
 ### Path computation
@@ -1454,9 +1454,12 @@ gNMI, Prometheus, `/config/get` and snapshots all reflect them.
 | GET | `/admin/snapshots` | All snapshots, newest first |
 | GET | `/admin/snapshot/content?path=<file>` | Contents of one snapshot; the path must resolve inside the snapshot directory |
 
-Snapshots record which physical-layer backend produced them. Restoring under a
-different backend is rejected rather than silently reinterpreted, because the
-GSNR values would not be comparable.
+Snapshots record which physical-layer backend produced them, and under the EGN
+backend its NLI model (`physics.nli_model`). Restoring under a different
+backend or NLI model is rejected rather than silently reinterpreted, because
+the GSNR values would not be comparable. An EGN snapshot from before the NLI
+model was recorded (when the backend computed the plain GN model) restores
+under either, with a warning under `egn`.
 
 At startup, `--restore <path>` or `--restore-latest` replays a snapshot before
 the servers accept traffic.

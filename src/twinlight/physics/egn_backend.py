@@ -26,6 +26,14 @@ cross-channel NLI in exactly the fibers both paths traverse, at its own
 power and frequency. The line is therefore as loaded as the network is,
 which is the difference from the GNPy backend (fully loaded SI comb).
 
+With ``physics.nli_model: egn`` (the default) each neighbour's
+cross-channel NLI is then corrected for its modulation format
+(``egn_kernel.cross_channel_correction``, Semrau 2019 Eq. 15), once per
+*co-propagation run* — a stretch of consecutive fibers both routes
+traverse — with the single-span term only where the neighbour's light
+enters the run straight from its transmitter. ``gn`` leaves the plain GN
+model, which is what GNPy's ``gn_model_analytic`` computes.
+
 This backend ships zero runtime dependency on
 ``optical-networking-gym`` — the EGN library is a *code reference*
 under GPL-3.0, not an import.
@@ -36,10 +44,10 @@ from __future__ import annotations
 import itertools
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from twinlight.config import TwinConfig
 from twinlight.loader.egn_topology import (
@@ -73,11 +81,13 @@ from twinlight.physics.egn_kernel import (
     FiberSpan,
     Neighbour,
     NoiseBudget,
+    RunFiber,
     ase_power,
-    cross_channel_nli_power,
+    cross_channel_correction,
     db_per_km_to_neper_per_m,
     dbm_to_w,
     nf_db_to_linear,
+    pump_nli_power,
     self_channel_nli_power,
 )
 from twinlight.physics.element_params import (
@@ -263,6 +273,48 @@ class _LinkPlan:
     fibers: tuple[_FiberStage, ...]
 
 
+@dataclass(frozen=True)
+class _Pump:
+    """A lit channel as a neighbour of the channel under test."""
+
+    offset_hz: float           # its frequency minus the channel under test's
+    power_offset_db: float     # its power above the reference channel's
+    baud_rate_hz: float
+    excess_kurtosis: float
+    # The fibers its light reaches, by UID, with their position along its
+    # route (0: the first fiber after its transmitter). Shared with the
+    # backend's per-route cache: read only.
+    lit: Mapping[str, int]
+
+
+class _SharedFiber(NamedTuple):
+    """A fiber the channel under test shares with one pump."""
+
+    cut_position: int    # along the channel under test's route
+    pump_position: int   # along the pump's route (0: first after its transmitter)
+    step: RunFiber       # the fiber, both powers and the pump's GN term in it
+
+
+def _co_propagation_runs(
+    shared: Sequence[_SharedFiber],
+) -> list[tuple[list[RunFiber], bool]]:
+    """A pump's co-propagation runs with the channel under test, from the
+    fibers they share in the channel's propagation order: each maximal
+    stretch of fibers consecutive along both routes, with whether the pump
+    enters it at the first fiber of its own route (un-dispersed)."""
+    runs: list[tuple[list[RunFiber], bool]] = []
+    previous: _SharedFiber | None = None
+    for item in shared:
+        if previous is None or (
+            item.cut_position != previous.cut_position + 1
+            or item.pump_position != previous.pump_position + 1
+        ):
+            runs.append(([], item.pump_position == 0))
+        runs[-1][0].append(item.step)
+        previous = item
+    return runs
+
+
 class EgnBackend:
     """GN-model QoT propagation + per-element /config mutation."""
 
@@ -296,6 +348,9 @@ class EgnBackend:
         # TopologyGraph k-shortest path) — Protocol requires the field.
         self.network = None
         self.available: bool = True
+        # "egn": GN plus the modulation-format correction of the
+        # cross-channel NLI; "gn": the plain GN model. Fixed at startup.
+        self.nli_model: str = config.physics.nli_model
 
         # Runtime writes, element UID → {attribute: value}. An attribute
         # absent here has its loaded value; the topology itself is never
@@ -311,9 +366,10 @@ class EgnBackend:
         # equipment models', taken at load and never written, and a write
         # changes no link's amplifiers, so an entry never goes stale.
         self._route_bands: dict[tuple[str, ...], list[tuple[float, float]]] = {}
-        # Route → the fibers its light reaches; dropped on every cut or
-        # restore, the only thing that changes it.
-        self._route_lit_fibers: dict[tuple[str, ...], frozenset[str]] = {}
+        # Route → the fibers its light reaches, each with its position along
+        # the route (0: the first fiber after the transmitter); dropped on
+        # every cut or restore, the only thing that changes it.
+        self._route_lit_fibers: dict[tuple[str, ...], dict[str, int]] = {}
 
         logger.info(
             "EGN backend ready: %d links, %d spans, %d boosters",
@@ -363,11 +419,21 @@ class EgnBackend:
         # Every power along the line is the reference channel's plus this
         # offset (amplifiers and ROADMs keep it, as GNPy's delta_pdb).
         offset_db = launch_power_dbm - self.spectral_defaults.power_dbm
-        neighbours = self._neighbours_by_fiber(
-            line_load, set(fiber_uids), centre_frequency_hz, baud_hz,
-        )
+        pumps = self._pumps(line_load, centre_frequency_hz, baud_hz)
+        fiber_set = set(fiber_uids)
+        # Fiber UID → the pumps in it (indices into ``pumps``), in
+        # ``line_load`` order.
+        neighbours: dict[str, list[int]] = {}
+        for index, pump in enumerate(pumps):
+            for uid in pump.lit.keys() & fiber_set:
+                neighbours.setdefault(uid, []).append(index)
+        # Per pump, the fibers it shares with this channel in propagation
+        # order, for the modulation-format correction.
+        correcting = self.nli_model == "egn"
+        shared: list[list[_SharedFiber]] = [[] for _ in pumps] if correcting else []
 
         budget = NoiseBudget()
+        position = 0  # of the fiber along this channel's route
         for plan in plans:
             for amp in plan.amplifiers:
                 budget.add_ase(
@@ -376,15 +442,27 @@ class EgnBackend:
                 )
             for fiber in plan.fibers:
                 cut_w = dbm_to_w(fiber.input_dbm + offset_db)
-                pumps = [
-                    Neighbour(offset_hz, dbm_to_w(fiber.input_dbm + their_offset_db), their_baud)
-                    for offset_hz, their_offset_db, their_baud in neighbours.get(fiber.uid, ())
-                ]
-                budget.add_nli(
-                    self_channel_nli_power(fiber.span, cut_w, baud_hz)
-                    + cross_channel_nli_power(fiber.span, cut_w, baud_hz, pumps),
-                    cut_w,
-                )
+                # Each pump's GN term, summed in line-load order as
+                # cross_channel_nli_power sums them.
+                cross: list[float] = []
+                for index in neighbours.get(fiber.uid, ()):
+                    pump = pumps[index]
+                    pump_w = dbm_to_w(fiber.input_dbm + pump.power_offset_db)
+                    nli_w = pump_nli_power(
+                        fiber.span, cut_w, baud_hz,
+                        Neighbour(pump.offset_hz, pump_w, pump.baud_rate_hz),
+                    )
+                    cross.append(nli_w)
+                    if correcting:
+                        shared[index].append(_SharedFiber(
+                            position, pump.lit[fiber.uid],
+                            RunFiber(fiber.span, cut_w, pump_w, nli_w),
+                        ))
+                budget.add_nli(self_channel_nli_power(fiber.span, cut_w, baud_hz) + sum(cross),
+                               cut_w)
+                position += 1
+        if correcting:
+            budget.add_nli_inverse_snr(self._format_correction(pumps, shared, baud_hz))
         qot = budget.result()
         # Treat infinite GSNR (no noise source) as a saturated 60 dB so
         # the BER calculation downstream stays finite.
@@ -403,16 +481,14 @@ class EgnBackend:
             pdl_elements=self._pdl_hinges(path_uids),
         )
 
-    def _neighbours_by_fiber(
+    def _pumps(
         self,
         line_load: Sequence[LitChannel],
-        fibers: set[str],
         centre_frequency_hz: float,
         baud_hz: float,
-    ) -> dict[str, list[tuple[float, float, float]]]:
-        """For each fiber of the channel under test, the lit channels in it:
-        ``(frequency offset [Hz], power offset from the reference [dB],
-        symbol rate [Hz])``.
+    ) -> list[_Pump]:
+        """The lit channels as neighbours of the channel under test, in
+        ``line_load`` order.
 
         A lit channel counts only in the fibers its own route traverses and
         its light reaches: up to the first failed fiber, not past it. One
@@ -420,19 +496,47 @@ class EgnBackend:
         fiber with it (spectrum assignment forbids it), so it is left out.
         """
         reference_dbm = self.spectral_defaults.power_dbm
-        result: dict[str, list[tuple[float, float, float]]] = {}
+        pumps: list[_Pump] = []
         for channel in line_load:
             offset_hz = channel.centre_frequency_hz - centre_frequency_hz
             if abs(offset_hz) < (baud_hz + channel.baud_rate_hz) / 2:
                 continue
             lit = self._route_lit_fibers.get(channel.path_uids)
             if lit is None:
-                lit = frozenset(self._lit_fibers(list(channel.path_uids)))
+                lit = {
+                    uid: position
+                    for position, uid in enumerate(self._lit_fibers(list(channel.path_uids)))
+                }
                 self._route_lit_fibers[channel.path_uids] = lit
-            entry = (offset_hz, channel.launch_power_dbm - reference_dbm, channel.baud_rate_hz)
-            for uid in lit & fibers:
-                result.setdefault(uid, []).append(entry)
-        return result
+            pumps.append(_Pump(
+                offset_hz=offset_hz,
+                power_offset_db=channel.launch_power_dbm - reference_dbm,
+                baud_rate_hz=channel.baud_rate_hz,
+                excess_kurtosis=channel.excess_kurtosis,
+                lit=lit,
+            ))
+        return pumps
+
+    @staticmethod
+    def _format_correction(
+        pumps: Sequence[_Pump],
+        shared: Sequence[Sequence[_SharedFiber]],
+        baud_hz: float,
+    ) -> float:
+        """The modulation-format correction of the channel's inverse SNR:
+        every pump's, over each of its co-propagation runs with the channel
+        (``egn_kernel.cross_channel_correction``). ``shared[i]`` are the
+        fibers pump ``i`` shares with the channel, in propagation order."""
+        total = 0.0
+        for pump, fibers in zip(pumps, shared, strict=True):
+            if pump.excess_kurtosis == 0.0:
+                continue
+            for run, undispersed in _co_propagation_runs(fibers):
+                total += cross_channel_correction(
+                    run, baud_hz, pump.offset_hz, pump.baud_rate_hz, pump.excess_kurtosis,
+                    pump_undispersed=undispersed,
+                )
+        return total
 
     def route_fibers(self, path_uids: list[str]) -> list[str]:
         """The designed spans of the route's links: the ``fiber_uids`` a

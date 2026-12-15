@@ -45,13 +45,17 @@ class LitChannel:
 
     What a backend that models the actual line load needs to place it: the
     route (to find the fibers it shares with the channel under test), where
-    it sits, how wide its signal is, and its launch power.
+    it sits, how wide its signal is, its launch power, and how far its
+    modulation format is from Gaussian (the excess kurtosis Φ of
+    ``physics/modulation.py``, which scales the EGN backend's
+    modulation-format correction of the NLI it causes).
     """
 
     path_uids: tuple[str, ...]
     centre_frequency_hz: float
     baud_rate_hz: float
     launch_power_dbm: float
+    excess_kurtosis: float
 
 
 class PhysicalBackend(Protocol):

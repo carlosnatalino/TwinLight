@@ -237,6 +237,52 @@ class TestCrossBackendRestore:
         gnpy_context.restore_from(path)
 
 
+class TestNliModelRestore:
+    """The EGN backend's NLI model (physics.nli_model) is recorded and
+    checked like the backend: the services' QoT differs between them."""
+
+    @staticmethod
+    def _egn(tmp_path: Path, nli_model: str) -> TapiContext:
+        from tests.conftest import _mesh_config
+
+        return TapiContext(_mesh_config(tmp_path, "egn", nli_model))
+
+    def test_recorded_and_restored_under_the_same_model(self, tmp_path: Path) -> None:
+        ctx = self._egn(tmp_path, "gn")
+        path = ctx.snapshot(tmp_path / "snap.json")
+        assert json.loads(path.read_text())["nli_model"] == "gn"
+        assert self._egn(tmp_path, "gn").restore_from(path) == []
+
+    def test_restore_under_another_model_is_refused(self, tmp_path: Path) -> None:
+        path = self._egn(tmp_path, "egn").snapshot(tmp_path / "snap.json")
+        with pytest.raises(ValueError, match="--nli-model egn"):
+            self._egn(tmp_path, "gn").restore_from(path)
+
+    def test_a_snapshot_from_before_the_switch_restores_with_a_warning(
+        self, tmp_path: Path,
+    ) -> None:
+        """Before physics.nli_model existed the EGN backend computed the
+        plain GN model: under 'gn' that is the same physics, under 'egn' the
+        restore says the numbers change."""
+        path = self._egn(tmp_path, "gn").snapshot(tmp_path / "snap.json")
+        data = json.loads(path.read_text())
+        del data["nli_model"]
+        path.write_text(json.dumps(data))
+        assert self._egn(tmp_path, "gn").restore_from(path) == []
+        (warning,) = self._egn(tmp_path, "egn").restore_from(path)
+        assert "--nli-model gn" in warning
+
+    def test_gnpy_records_none_and_ignores_the_setting(
+        self, gnpy_twin_config, tmp_path: Path,
+    ) -> None:
+        ctx = TapiContext(gnpy_twin_config)
+        path = ctx.snapshot(tmp_path / "snap.json")
+        assert json.loads(path.read_text())["nli_model"] is None
+        other = gnpy_twin_config.model_copy(deep=True)
+        other.physics.nli_model = "gn"
+        assert TapiContext(other).restore_from(path) == []
+
+
 def _v1_snapshot(ctx: TapiContext, path: Path) -> str:
     """A snapshot as main wrote it: version 1, no launch power, and the block
     first-fit gave from slot 0 — outside the band the amplifiers pass."""

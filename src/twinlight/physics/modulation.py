@@ -11,12 +11,34 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
+from fractions import Fraction
 
 
 class ModulationFormat(str, Enum):
     DP_QPSK = "DP-QPSK"
     DP_16QAM = "DP-16QAM"
     DP_64QAM = "DP-64QAM"
+
+
+def square_qam_excess_kurtosis(bits_per_symbol: int) -> float:
+    """Excess kurtosis Φ = E|X|⁴ / E²|X|² − 2 of a uniform square QAM with
+    2**bits_per_symbol points, from the constellation's moments.
+
+    Semrau, Sillekens, Killey, Bayvel, J. Lightwave Technol. 37(19):5122
+    (2019), Eq. 4 and Table I (QPSK −1, 16-QAM −0.68, 64-QAM −0.619,
+    Gaussian 0); Poggiolini et al., J. Lightwave Technol. 33(2):459 (2015)
+    list the same values with the opposite sign (1, 17/25, 13/21). The
+    in-phase and quadrature levels are the PAM levels ±1, ±3, …, ±(L − 1),
+    L = √M; the sums are exact (rational) before the conversion to float.
+    """
+    levels_per_axis = math.isqrt(2 ** bits_per_symbol)
+    if bits_per_symbol < 2 or bits_per_symbol % 2 or levels_per_axis < 2:
+        raise ValueError(f"not a square QAM: {bits_per_symbol} bits per symbol")
+    pam = [2 * k - levels_per_axis + 1 for k in range(levels_per_axis)]
+    points = [(i, q) for i in pam for q in pam]
+    second = Fraction(sum(i * i + q * q for i, q in points), len(points))
+    fourth = Fraction(sum((i * i + q * q) ** 2 for i, q in points), len(points))
+    return float(fourth / second**2 - 2)
 
 
 @dataclass(frozen=True)
@@ -32,6 +54,11 @@ class ModulationParams:
     # which need 15.2 and 21.1 dB to reach 3.8e-3 — see PHYSICS.md § 3.
     req_gsnr_db: float
     bits_per_symbol: int  # Selects BER Gaussian approximation formula
+    # Excess kurtosis Φ of the constellation (square_qam_excess_kurtosis):
+    # how far the format is from Gaussian. Scales the EGN backend's
+    # modulation-format correction of the NLI this channel causes on others
+    # (physics/egn_kernel.py); 0 for a Gaussian signal.
+    excess_kurtosis: float
 
 
 # Standard ITU-T parameters for 50 GHz gridded C-band coherent channels.
@@ -41,18 +68,21 @@ MODULATION_TABLE: dict[str, ModulationParams] = {
         spacing_hz=50e9,
         req_gsnr_db=8.5,
         bits_per_symbol=2,
+        excess_kurtosis=square_qam_excess_kurtosis(2),
     ),
     ModulationFormat.DP_16QAM: ModulationParams(
         baud_rate_hz=32e9,
         spacing_hz=50e9,
         req_gsnr_db=14.5,
         bits_per_symbol=4,
+        excess_kurtosis=square_qam_excess_kurtosis(4),
     ),
     ModulationFormat.DP_64QAM: ModulationParams(
         baud_rate_hz=32e9,
         spacing_hz=50e9,
         req_gsnr_db=20.5,
         bits_per_symbol=6,
+        excess_kurtosis=square_qam_excess_kurtosis(6),
     ),
 }
 

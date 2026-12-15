@@ -141,6 +141,18 @@ class TestTree:
         assert margin.spec.config and margin.spec.minimum == 0
         assert not slots.spec.config and "restart-only" in slots.spec.note
         assert not inert.spec.config and "not read" in inert.spec.note
+        nli_model = _nodes(gnpy_context, "/Config/physics/nli_model")[0]
+        assert not nli_model.spec.config and "restart-only" in nli_model.spec.note
+
+    async def test_modulation_list_carries_the_excess_kurtosis(
+        self, gnpy_context: TapiContext,
+    ) -> None:
+        """The Φ the EGN backend's format correction reads, per format."""
+        tree = await render_tree(_nodes(gnpy_context, "/ModulationList/*/excess_kurtosis"),
+                                 RenderOptions(source_for(gnpy_context, "operational")))
+        values = {fmt: leaves["excess_kurtosis"] for fmt, leaves in tree["ModulationList"].items()}
+        assert values == pytest.approx({"DP-QPSK": -1.0, "DP-16QAM": -0.68,
+                                        "DP-64QAM": -13 / 21})
 
     async def test_service_selected_by_name_and_reports_qot(
         self, gnpy_context: TapiContext,

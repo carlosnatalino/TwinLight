@@ -297,6 +297,10 @@ MODULATION_LEAVES = (
            "power_dbm, the same for every format", "dBm"),
     _state("req_gsnr_db", "number", "Required GSNR for admission", "dB"),
     _state("bits_per_symbol", "integer", "Bits per symbol per polarization"),
+    _state("excess_kurtosis", "number",
+           "Excess kurtosis E|X|^4/E^2|X|^2 - 2 of the constellation (0 for a "
+           "Gaussian signal); scales the egn backend's modulation-format "
+           "correction of the NLI a channel of this format causes"),
 )
 
 
@@ -638,6 +642,7 @@ class TreeBuilder:
                 "tx_power_dbm": self.ctx.default_launch_power_dbm,
                 "req_gsnr_db": p.req_gsnr_db,
                 "bits_per_symbol": p.bits_per_symbol,
+                "excess_kurtosis": p.excess_kurtosis,
             }
             path = ("ModulationList", fmt)
             return Branch(path, "entry", lambda: {

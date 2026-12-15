@@ -1982,10 +1982,13 @@ class TapiContext:
         against those on every use, so no change can leave it stale: the
         allocation and the service objects, which admission, replacement and
         restore assign anew rather than mutate; the launch power and the
-        format, by value. The amplifier bands are never written and the
-        spectrum grid is restart-only. An admission re-evaluates every
-        neighbour, each over every lit lightpath, so this is what keeps the
-        line load from being rebuilt service by service each time.
+        format, by value. The format gives the symbol rate and the excess
+        kurtosis (the modulation table is constant), so a neighbour that
+        changes format changes the channel. The amplifier bands are never
+        written and the spectrum grid is restart-only. An admission
+        re-evaluates every neighbour, each over every lit lightpath, so this
+        is what keeps the line load from being rebuilt service by service
+        each time.
         """
         from twinlight.physics.modulation import get_params
 
@@ -1998,11 +2001,13 @@ class TapiContext:
         channel: LitChannel | None = None
         if path and not self._out_of_band(uuid):
             centre_hz, _width_hz, power_dbm = self._service_channel(svc, path)
+            params = get_params(svc.modulation_format)
             channel = LitChannel(
                 path_uids=tuple(path),
                 centre_frequency_hz=centre_hz,
-                baud_rate_hz=get_params(svc.modulation_format).baud_rate_hz,
+                baud_rate_hz=params.baud_rate_hz,
                 launch_power_dbm=power_dbm,
+                excess_kurtosis=params.excess_kurtosis,
             )
         self._lit_channel_memo[uuid] = (allocation, svc, inputs, channel)
         return channel
@@ -3061,6 +3066,10 @@ class TapiContext:
             # be replayed against the wrong physics — silently
             # falsifying experiments). Same string as physics.backend.
             "backend": self._backend.name,
+            # The NLI model, for the same reason, under a backend that has a
+            # choice of them (the EGN backend's physics.nli_model); None
+            # under GNPy. Additive: a snapshot without it still restores.
+            "nli_model": getattr(self._backend, "nli_model", None),
             "spectrum": self._spectrum_state.to_dict(),
             "services": [s.model_dump(by_alias=True) for s in self._services.values()],
             # Additive key: snapshots without it restore with fresh jobs.
@@ -3118,6 +3127,21 @@ class TapiContext:
                 f"{self._backend.name!r} — start the twin with "
                 f"--physics-backend {snap_backend} to restore this snapshot"
             )
+        # Likewise the NLI model. A snapshot that predates the key, taken
+        # under the EGN backend, was computed with the plain GN model.
+        running_model = getattr(self._backend, "nli_model", None)
+        snap_model = data.get("nli_model")
+        if running_model is not None and snap_model and snap_model != running_model:
+            raise ValueError(
+                f"Snapshot was taken under NLI model {snap_model!r} but the "
+                f"running process uses {running_model!r} — start the twin with "
+                f"--nli-model {snap_model} (physics.nli_model) to restore this "
+                f"snapshot"
+            )
+        unrecorded_model = (
+            running_model not in (None, "gn") and "nli_model" not in data
+            and snap_backend == self._backend.name
+        )
 
         # Clear existing live state. Restore replaces, never merges:
         # un-fail every currently-failed link, drop overrides + caches,
@@ -3207,6 +3231,14 @@ class TapiContext:
             "that override was not restored"
             for key, why in dropped.items()
         ]
+        if unrecorded_model:
+            warnings.append(
+                f"the snapshot does not record its NLI model: it predates "
+                f"physics.nli_model, when the {self._backend.name} backend "
+                f"computed the plain GN model. Its lightpaths are evaluated "
+                f"with {running_model!r}; start the twin with --nli-model gn "
+                f"to reproduce the numbers it was taken with"
+            )
         thz = 1e-12
         for uuid, svc in self._services.items():
             if self._out_of_band(uuid):

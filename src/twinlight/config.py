@@ -548,14 +548,28 @@ class PhysicsConfig(BaseModel):
     ``egn``: the closed-form GN/EGN kernel in ``physics/egn_kernel.py``.
     Self-contained — no extra install, and no equipment file required.
 
+    ``nli_model`` selects the kernel's NLI model under the ``egn`` backend;
+    the ``gnpy`` backend ignores it.
+
     Selection is a startup choice: once the process is running, all
-    baselines come from the same backend, and a snapshot taken under one
-    backend cannot be restored under the other.
+    baselines come from the same backend and NLI model, and a snapshot
+    taken under one cannot be restored under another.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     backend: Literal["gnpy", "egn"] = "gnpy"
+    nli_model: Literal["egn", "gn"] = Field(
+        default="egn",
+        description=(
+            "NLI model of the egn backend. 'egn': the GN model with the "
+            "closed-form modulation-format correction of the cross-channel "
+            "NLI (Semrau et al., JLT 2019, Eq. 15 without ISRS), so QPSK "
+            "neighbours cause less NLI than 16QAM and 64QAM ones. 'gn': the "
+            "plain incoherent GN model, which GNPy's gn_model_analytic "
+            "computes. Ignored by the gnpy backend."
+        ),
+    )
 
 
 # -- Root config ------------------------------------------------------------

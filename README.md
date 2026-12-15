@@ -255,8 +255,9 @@ twinlight --config examples/twin_config.yaml --rest-port 8081 -vv
 twinlight --config examples/twin_config.yaml --physics-backend egn
 ```
 
-`--physics-backend {gnpy,egn}` overrides `physics.backend` in the YAML file; CLI
-arguments always win over the configuration file.
+`--physics-backend {gnpy,egn}` overrides `physics.backend` in the YAML file, and
+`--nli-model {egn,gn}` the EGN backend's `physics.nli_model`; CLI arguments
+always win over the configuration file.
 
 ### Create a connectivity service
 
@@ -543,7 +544,7 @@ available, selected by `physics.backend` or `--physics-backend`:
 | Backend | Method | Notes |
 |---------|--------|-------|
 | `gnpy` (default) | Split-step propagation over the designed network; the service channel on the equipment library's SI comb | Needs a GNPy equipment library; the reference implementation of the GN/EGN model [[10]](#ref-10) |
-| `egn` | Closed-form GN kernel in `physics/egn_kernel.py`; the lightpaths actually lit load the line | Follows Carena *et al.* [[8]](#ref-8) [[9]](#ref-9), with the NLI of Poggiolini *et al.* [[33]](#ref-33). Reuses GNPy's amplifier design, operating points and noise-figure models when an equipment library is configured, and matches the GNPy backend within 0.05–0.25 dB at the same load; works without one too |
+| `egn` | Closed-form GN kernel in `physics/egn_kernel.py`; the lightpaths actually lit load the line, and by default their cross-channel NLI is corrected for their modulation format | Follows Carena *et al.* [[8]](#ref-8) [[9]](#ref-9), with the NLI of Poggiolini *et al.* [[33]](#ref-33) and the closed-form modulation-format (EGN) correction of Semrau *et al.* [[35]](#ref-35), whose many-span limit is Poggiolini *et al.* [[36]](#ref-36). Reuses GNPy's amplifier design, operating points and noise-figure models when an equipment library is configured; with the plain GN model (`physics.nli_model: gn`) it matches the GNPy backend within 0.05–0.25 dB at the same load, and the correction raises the GSNR by 0.2–0.35 dB at full load. Works without an equipment library too |
 
 Both produce a backend-agnostic `OpmBaseline` that the transient layer perturbs,
 so results stay comparable across backends.
@@ -576,11 +577,14 @@ conclusions from the twin.
 
 ### Modulation formats
 
-| Format | Bits/symbol | Required GSNR | Baud rate |
-|--------|-------------|---------------|-----------|
-| DP-QPSK | 2 | 8.5 dB | 32 Gbaud |
-| DP-16QAM | 4 | 14.5 dB | 32 Gbaud |
-| DP-64QAM | 6 | 20.5 dB | 32 Gbaud |
+| Format | Bits/symbol | Required GSNR | Baud rate | Excess kurtosis Φ |
+|--------|-------------|---------------|-----------|-------------------|
+| DP-QPSK | 2 | 8.5 dB | 32 Gbaud | −1 |
+| DP-16QAM | 4 | 14.5 dB | 32 Gbaud | −17/25 |
+| DP-64QAM | 6 | 20.5 dB | 32 Gbaud | −13/21 |
+
+Φ = E\|X\|⁴/E²\|X\|² − 2 scales the EGN backend's modulation-format correction
+of the NLI a channel causes on its neighbours [[35]](#ref-35) [[36]](#ref-36).
 
 ## Configuration
 
@@ -596,6 +600,7 @@ gnpy:
 
 physics:
   backend: gnpy                # gnpy | egn
+  nli_model: egn               # egn backend: egn (format-corrected) | gn
 
 transients:
   edfa_reservoir: { enabled: true,  tau_ms: 10.0 }
@@ -762,6 +767,8 @@ implement. Citation keys used in code comments are shown in brackets.
 32. <a id="ref-32"></a>ITU-T Recommendation G.709, *Interfaces for the optical transport network*. — the RS(255,239) GFEC, default code of the hard-decision model.
 33. <a id="ref-33"></a>P. Poggiolini, G. Bosco, A. Carena, V. Curri, Y. Jiang, and F. Forghieri, "The GN-model of fiber non-linear propagation and its applications," *IEEE/OSA Journal of Lightwave Technology*, vol. 32, no. 4, pp. 694–721, 2014 (arXiv:1209.0394). `[Poggiolini_2014]` — incoherent closed form (Eq. 120/123) for the EGN kernel's cross-channel NLI, as GNPy's `gn_model_analytic` implements it.
 34. <a id="ref-34"></a>Y. Sun, A. K. Srivastava, J. L. Zyskind, J. W. Sulhoff, C. Wolf, and R. W. Tkach, "Fast power transients in WDM optical networks with cascaded EDFAs," *Electronics Letters*, vol. 33, no. 4, pp. 313–314, 1997. `[Sun_1997_FastPowerTransients]` — the transient's rate scales linearly with the number of EDFAs.
+35. <a id="ref-35"></a>D. Semrau, E. Sillekens, R. I. Killey, and P. Bayvel, "A modulation format correction formula for the Gaussian noise model in the presence of inter-channel stimulated Raman scattering," *IEEE/OSA Journal of Lightwave Technology*, vol. 37, no. 19, pp. 5122–5131, 2019 (arXiv:1903.02506); erratum, vol. 38, no. 6, p. 1604, 2020, which fixes the printed φ_i,k of Eqs. 14–16 (the arXiv text is already right). `[Semrau_2019]` — closed-form modulation-format correction of the cross-channel NLI per interferer and span count (Eqs. 8–12, 14, 15), applied by the EGN backend without ISRS.
+36. <a id="ref-36"></a>P. Poggiolini, G. Bosco, A. Carena, V. Curri, Y. Jiang, and F. Forghieri, "A simple and effective closed-form GN model correction formula accounting for signal non-Gaussian distribution," *IEEE/OSA Journal of Lightwave Technology*, vol. 33, no. 2, pp. 459–473, 2015 (arXiv:1402.3528). `[Poggiolini_2015]` — the correction's many-span, large-spacing limit (Eq. 2) and the excess-kurtosis values of PM-QPSK/16QAM/64QAM.
 
 ## License and acknowledgements
 

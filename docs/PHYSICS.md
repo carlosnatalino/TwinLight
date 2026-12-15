@@ -111,10 +111,72 @@ power where the source adds it, and the inverse SNRs add along the path
   `gnpy.core.science_utils.NliSolver._psi` to 1e-9 in the tests. Each
   fiber's own γ and |β₂| come from the equipment library (GNPy's SSMF:
   γ = 1.265 W⁻¹km⁻¹, |β₂| = 21.3 ps²/km, also the defaults without one).
-- The EGN correction of Carena *et al.* 2014 `[Carena_2014]`
-  [[9]](../README.md#ref-9) to the cross-channel term is not applied (see
-  [Known limitations](#known-limitations)); like GNPy's `gn_model_analytic`,
-  the kernel is the plain GN model.
+- **Modulation-format correction** of the cross-channel term
+  (`physics.nli_model: egn`, the default; `gn` turns it off). The GN model
+  treats every signal as Gaussian noise. A QAM signal is not, and the EGN
+  model of Carena *et al.* 2014 `[Carena_2014]` [[9]](../README.md#ref-9)
+  shows that the GN model then overestimates the NLI one channel causes on
+  another, most at short reach and for low-order formats. The kernel adds,
+  per pump k, the closed-form correction of Semrau *et al.* 2019
+  `[Semrau_2019]` [[35]](../README.md#ref-35), Eq. 15 without inter-channel
+  stimulated Raman scattering (C_r = 0, ᾱ = α) or dispersion slope, with the
+  φ_i,k of the paper's erratum (the printed version has a misprint; the
+  arXiv text does not):
+
+  ```
+  η_corr ≈ η_1 + ñ·η_a          (Eq. 8; ñ = 0 for one span, ñ = n for n spans)
+  η_1 = (80/81) Φ_k (P_k/P_i)² γ²/B_k · atan(φ_ik B_i/α)/(φ_ik α) · (α L_eff)²,
+        φ_ik = 2π² |Δf| |β₂|                                      (Eq. 9 with Eq. 14)
+  η_a = (80/81) Φ_k (P_k/P_i)² γ²/B_k · L_eff² · 2π/(|φ| B_k²)
+        · [(2|Δf| − B_k) ln((2|Δf| − B_k)/(2|Δf| + B_k)) + 2 B_k],
+        φ = 4π² |β₂| L                                            (Eq. 12)
+  P_NLI,corr = η_corr · P_i³ at the fiber input
+  ```
+
+  with α the *power* attenuation (twice the kernel's field α) and
+  Φ_k = E|X|⁴/E²|X|² − 2 the pump's excess kurtosis: −1 for QPSK, −17/25 for
+  16QAM, −13/21 for 64QAM, 0 for a Gaussian signal (Semrau Table I;
+  Poggiolini *et al.* 2015 list 1, 17/25, 13/21 with the opposite sign). Φ is
+  computed from the constellation's moments in `physics/modulation.py` and
+  listed under `/transparent` `ModulationList`. η_1 is the correction in a
+  span the pump enters un-dispersed; η_a is the slope per span for many
+  spans, exact in closed form (Semrau's Appendix). For |Δf| ≫ B_k, η_a is
+  Poggiolini *et al.* 2015 `[Poggiolini_2015]` [[36]](../README.md#ref-36)
+  Eq. 2 for one interferer, the per-span term the optical-networking-gym
+  kernel applies.
+
+  Semrau's links are uniform and every channel is launched at the first
+  span; the twin's lightpaths share only part of a route over spans that
+  differ. The correction is therefore applied per pump and per
+  **co-propagation run** (a stretch of consecutive fibers both routes
+  traverse), each fiber with its own γ, |β₂|, loss and length and both
+  powers at its input, as the GN terms are:
+
+  - η_1 once, on the run's first fiber, and only if the pump enters that
+    fiber straight from its transmitter (the first fiber of its own route).
+    A pump that joins after travelling elsewhere is already dispersed and
+    gets none.
+  - η_a on every fiber of the run, except a one-fiber run with an
+    un-dispersed pump, which is Semrau's n = 1 (ñ = 0).
+  - η_1 is scaled by (α L_eff)². Eq. 14 is the lossy-span link function
+    (1/α² at the CUT's centre rather than L_eff²), and the GN term above is
+    the lossy-span shape scaled by L_eff², so the scaled form keeps the
+    correction's ratio to the GN term independent of the span length.
+  - A bound: over a run, a pump's corrected contribution is never below
+    (1 + (5/6)Φ_k) times its GN contribution. 5/6 = (80/81)/(32/27) is the
+    factor of Φ in Semrau Eq. 16, so the bound is the correction of a pump
+    entering a single span un-dispersed; with Φ ≥ −1 (any constellation) the
+    corrected NLI stays positive. η_a exceeds the bound on spans below about
+    8 dB of loss, where its per-span ratio to the GN term, (5/6)|Φ|·2/(αL) for
+    |Δf| ≫ B_k, passes 5/6, and Eq. 8 does on runs of two or three short
+    spans, where ñ = n overshoots: the bound guards the formula outside its
+    range ([Known limitations](#known-limitations)).
+  - The self-channel term is not corrected; neither closed form corrects it.
+
+  `physics.nli_model: gn` gives the plain GN model, bit for bit what the
+  backend computed before the correction existed and the expression GNPy's
+  `gn_model_analytic` evaluates. The GNPy backend ignores the setting: GNPy
+  has no modulation-format correction.
 
 The kernel's structure derives from the Cython QoT kernel in
 [optical-networking-gym][ong] [[18]](../README.md#ref-18), a project by the same
@@ -134,8 +196,8 @@ reference everywhere (see [Launch power](#launch-power)).
 
 **Line load: the lit lightpaths.** A channel's neighbours are the admitted
 lightpaths, not an assumed comb. Each one adds cross-channel NLI in exactly
-the fibers both routes traverse, at its own frequency, symbol rate and power,
-and nowhere else; a lightpath whose route is cut is a neighbour only on the
+the fibers both routes traverse, at its own frequency, symbol rate and power
+(and, with the correction, for its own modulation format), and nowhere else; a lightpath whose route is cut is a neighbour only on the
 fibers before the cut. Lighting a lightpath therefore lowers the GSNR of every
 lightpath it shares a fiber with, and removing it restores them; the twin
 re-evaluates those lightpaths on each admission, removal and replacement,
@@ -143,9 +205,26 @@ before the request returns, so their operational-state never lags the change.
 Under the GNPy backend every channel is evaluated on the fully loaded SI comb (GNPy
 propagates one path at a time and cannot place a channel that joins or leaves
 mid-route), so another lightpath does not change its result. Given the same
-load, the two backends agree: within 0.05 dB on the test mesh, and within
-0.25 dB over CORONET routes up to 2,850 km (the residual is GNPy's frequency
-dependence, which EGN evaluates at one frequency).
+load and the plain GN model (`physics.nli_model: gn`), the two backends agree:
+within 0.05 dB on the test mesh, and within 0.25 dB over CORONET routes up to
+2,850 km (the residual is GNPy's frequency dependence, which EGN evaluates at
+one frequency). With the modulation-format correction (the default) the EGN
+backend's GSNR is higher by the correction. Measured for a channel at
+193.1 THz, every channel at 0 dBm and 32 GBd, the GSNR gain over the GN model
+when the neighbours are QPSK / 16QAM / 64QAM:
+
+| Route | Fibers | GN model, full load (GNPy) | Full load: SI comb | Light load: 2 neighbours at ±50 GHz |
+|-------|-------:|---------------------------:|-------------------:|------------------------------------:|
+| Mesh A→B, 80 km | 1 | 24.49 dB (24.50) | +0.31 / +0.21 / +0.19 dB | +0.10 / +0.07 / +0.06 dB |
+| Mesh A→C, 160 km | 2 | 21.48 dB (21.48) | +0.31 / +0.21 / +0.19 dB | +0.10 / +0.07 / +0.06 dB |
+| CORONET Albany→Long Island, 669 km | 7 | 15.91 dB (15.87) | +0.32 / +0.22 / +0.20 dB | +0.10 / +0.07 / +0.06 dB |
+| CORONET Abilene→Baltimore, 2,847 km | 32 | 11.09 dB (10.94) | +0.34 / +0.23 / +0.21 dB | +0.11 / +0.07 / +0.07 dB |
+
+The GSNR gain is similar at 80 and 2,847 km because two effects cancel. On
+the one-span link the correction removes 60 % of the NLI of a QPSK comb, but
+NLI is 12 % of the noise there; at 2,847 km NLI is 25 % of the noise and the
+correction removes 30 % of it, since the single-span term counts once and the
+per-span slope is smaller.
 
 **Shared amplifier placement.** The GN model needs every fiber to end in an
 amplifier: a single un-split 336 km span would be modelled as one amplifier
@@ -549,7 +628,8 @@ used for research.
 | **EDFA reservoir** | Exponential step response (Bononi & Rusch Eq. 19/29) with asymmetric τ_add/τ_drop; the peak is the saturated amplifier's swing, reached at the event and relaxing to the AGC set point with τ_e/M | Full ODE integration (their Eq. 5) including spectral hole burning and gain clamping, and the AGC loop's own response | Low — the step response is accurate for add/drop events; the full ODE would matter for fast repeated events, and an AGC loop faster than the reservoir would cut the peak below the saturated swing |
 | **EDFA excursion visibility** | τ_e is 10–100 µs, so a wall-clock poll essentially always samples the relaxed state and the model reads ~0 dB between events | Same physics — this *is* what AGC does | Low, but easy to mistake for an inactive model: to see the excursion you must sample near an add/drop, which the twin only produces on service create/delete |
 | **EDFA excursion magnitude** | 10·log10(N_before/N_after) per run of amplifiers with the same event record, the runs added; N counts the lit lightpaths through the amplifier, under both backends | Sun *et al.* 1997: the same ratio for a saturated amplifier, with spectral hole burning and gain tilt adding channel-dependent terms | Low — two links whose loads change by the same counts at the same event are taken for one run, which can undercount a route whose companions differ; under GNPy the QoT baseline assumes the full comb while the reservoir sees only the lit lightpaths, so its excursions are those of a line without loading channels |
-| **EGN kernel** | The incoherent GN model (Poggiolini 2014 Eq. 120/123) for the channel itself and each co-propagating lightpath, over GNPy's designed amplifiers at their operating points and noise figures; γ, \|β₂\| and the NF at one frequency; no EGN correction on the cross-channel term; no ROADM or transceiver noise (GNPy adds none on these paths either: the adapter's transmitter is ideal) | GNPy evaluates each channel at its own frequency, with gain and NF ripple and the dispersion slope | Low — with the same load the backends agree within 0.05 dB on 80–160 km routes and 0.25 dB at 2,850 km. Before this revision the self-channel term used π²/4 inside the asinh (≈2 dB too little NLI) and the boosters, connector losses and operating-gain NF were missing, which put EGN OSNR ~7 dB above GNPy |
+| **EGN kernel** | The incoherent GN model (Poggiolini 2014 Eq. 120/123) for the channel itself and each co-propagating lightpath, by default with the modulation-format correction of the cross-channel term (next row), over GNPy's designed amplifiers at their operating points and noise figures; γ, \|β₂\| and the NF at one frequency; no ROADM or transceiver noise (GNPy adds none on these paths either: the adapter's transmitter is ideal) | GNPy evaluates each channel at its own frequency, with gain and NF ripple and the dispersion slope | Low — with the plain GN model (`physics.nli_model: gn`) and the same load the backends agree within 0.05 dB on 80–160 km routes and 0.25 dB at 2,850 km; with the correction they differ by it (0.2–0.35 dB at full load, [§ EGN backend](#egn-backend)). Before an earlier revision the self-channel term used π²/4 inside the asinh (≈2 dB too little NLI) and the boosters, connector losses and operating-gain NF were missing, which put EGN OSNR ~7 dB above GNPy |
+| **Modulation-format (EGN) correction** | Semrau 2019 Eq. 15 without ISRS, cross-channel term only (the XPM assumption), per pump and per co-propagation run: the single-span term once, only where the pump enters from its transmitter; the asymptotic term on every fiber (ñ = n); the single-span term scaled to L_eff²; the run's correction bounded at (5/6)\|Φ\| of the GN term. A pump that joins mid-route is treated as fully dispersed, whatever the dispersion it and the channel under test have accumulated; each fiber keeps its own parameters | Semrau and Poggiolini 2015 derive the correction for identical spans with every channel launched at the first span; the full EGN model (Carena 2014) also corrects the self-channel and multi-channel terms and needs a numerical integral per span count | Moderate at two spans, on short spans and for a dispersed pump that joins, low elsewhere — measured against direct quadrature of the cross-channel integrals (Semrau Eq. 4 with the exact single-span link function, and the GN reference formula over the same region), for QPSK pumps over identical 0.2 dB/km SSMF spans (`tests/test_physics/test_egn_correction.py::TestAgainstTheEgnIntegral` pins the single-pump figures). Summed over a full comb (32 pumps a side at 50 GHz) on 80 km spans, the corrected cross-channel NLI is 0.2 dB high at one span, 1.8 dB low at two (ñ = n counts the slope twice where the integral has grown by about one) and within 0.35 dB from three spans on; on 100 km spans it is within 0.85 dB at every span count. The plain GN model is 7.5 dB high at one span and 2.9 dB high at 20. Pump by pump the error is larger and of both signs. An adjacent (50 GHz) pump is 0.8–1.0 dB high at one span, 0.8–2.6 dB low at two and within 0.75 dB from five (80–120 km spans), and a pump 1.6 THz away is up to 3.4 dB high at five spans. A lightpath whose only neighbours are adjacent, over two to five spans, therefore gets up to 2.6 dB too little cross-channel NLI. On shorter spans the GN closed form is itself low (0.7 dB at 50 km, the lossy-span approximation of Poggiolini 2014 Eq. 123) and the correction is not, so from two spans on the corrected NLI of an adjacent pump is 2–4 dB low on 50 km spans and 0.7–3.4 dB low on 65 km spans. An adjacent pump that joins after m spans elsewhere and shares one span is over-corrected by 1.4 dB of its NLI for m = 3 and 2.0 dB for m = 10: a dispersed pump tends to a Gaussian signal, so the integral's correction fades with m, and the rule's does not. Semrau report 0.45 dB mean error of the closed form against split-step simulation, largest at few spans. With 0.2 dB/km SSMF the bound binds on spans under ~8 dB of loss (≈ 40 km; outside the asymptotic formula's range), and where ñ = n overshoots: on runs of two spans up to 73–86 km and three spans up to 57–65 km (adjacent to distant pumps). GNPy's design pads a span under 10 dB of loss at the fiber input, so on a designed network short spans carry little NLI (6 of CORONET's 870 spans are under 30 km, and are launched 6 dB lower). The joining-pump rule, the per-run treatment of heterogeneous spans and the bound are this twin's, not the papers' |
 | **Phase noise (EEPN)** | Shieh & Ho Eq. 33–41, contributing ≈ −0.1 dB at 2150 km on CORONET | Same | None — implemented per the reference; the penalty scales with accumulated dispersion as Shieh & Ho predict |
 | **PMD drift** | Each fiber's DGD (τᵢ ∝ √Lᵢ) drifts sinusoidally, ±10 % with a 90 s period, and the path DGD is their quadrature sum | Maxwell-distributed DGD with a stochastic drift process; field drift timescale is not universal | Low — the quadrature accumulation and the per-fiber magnitudes are right; the trajectory shape is an approximation, and on a long route the incoherent phases shrink the path's swing well below ±10 % |
 | **PDL ensemble** | Deterministic incommensurate drift covers the alignment ensemble over time | Explicit Monte-Carlo over hinge alignments | Low — equivalent in the long run, and reproducible, but a short window is not a fair ensemble sample |
@@ -558,7 +638,7 @@ used for research.
 | **Post-FEC BER, hard-decision model** | Sklar's decoded symbol error rate, converted to bits at the channel ratio p/p_s | Sklar Ch. 8 converts at 2^(m−1)/(2^m − 1), treating wrong output symbols as random | Low — the channel ratio matches the published RS(255,239) coding gain; both ignore miscorrection and burst errors, and neither describes concatenated or soft-decision codes (CFEC, oFEC) |
 | **Soft-decision post-FEC BER** | GMI and NGMI are reported but not mapped to a post-FEC BER | Per-code NGMI threshold or waterfall (Alvarado *et al.* 2015) | Known gap — needs per-code NGMI data, which specifications rarely publish |
 | **Admission thresholds** | Required GSNRs sit at pre-FEC BERs of 3.9e-3 (QPSK), 6.6e-3 (16QAM), 6.1e-3 (64QAM) | One FEC limit for every format: 8.5 / 15.2 / 21.1 dB at 3.8e-3 | **Moderate** — 16QAM and 64QAM admission is 0.6–0.7 dB optimistic against the 7% HD-FEC limit, absorbed by the default 1.5 dB `qot_margin_db`. The values are unchanged so admission behaves as before |
-| **Line load** | GNPy: every channel on the fully loaded SI comb. EGN: the admitted lightpaths, each in the fibers it shares with the channel under test, up to the first failed fiber of its route (the transmitter still emits; the cut stops the light); a lightpath outside its amplifier band counts nowhere | Network-wide propagation of the actual spectrum | Low — the GNPy number is the worst case the line is designed for; the EGN number follows the network's load, and the two agree at full load |
+| **Line load** | GNPy: every channel on the fully loaded SI comb. EGN: the admitted lightpaths, each in the fibers it shares with the channel under test, up to the first failed fiber of its route (the transmitter still emits; the cut stops the light); a lightpath outside its amplifier band counts nowhere | Network-wide propagation of the actual spectrum | Low — the GNPy number is the worst case the line is designed for; the EGN number follows the network's load. At full load the two agree with the plain GN model (`physics.nli_model: gn`), and differ by the modulation-format correction with it |
 | **Environmental loss drift** | Every span's loss changes by dα/dT·ΔT at the route's mean span length; the amplifiers hold their output power, so the OSNR loses that δ and the GSNR its ASE share of it; the NF's dependence on the amplifier's gain is ignored; dα/dT has no recorded source | Per-span temperatures and lengths, each amplifier's own ASE share and NF at its new gain | Low — δ is ≈0.1 dB per 100 km span for 5 °C; with unequal spans the mean-length δ weights every amplifier's ASE equally, and the coefficient itself is uncited |
 | **Thermal CD coefficient** | dD/dT = −0.0015 ps/(nm·km·°C) for every fiber | Kato *et al.* 2000 measure −0.0005 to −0.0038 ps/(nm·km·°C) across fiber types, set by the dispersion slope, with no G.652 value | Low — the default is inside their range, not a G.652 measurement; the CD swing it gives (≈0.75 ps/nm per 100 km for 5 °C) is far below what a coherent DSP compensates |
 | **Spectral scope** | C-band only | C+L, multi-band | Known gap — the grid is parameterised but the physics is not |
