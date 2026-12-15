@@ -280,3 +280,157 @@ class TestInvariant:
 
         assert fraction_of_bound([100.0] * 6) < 0.5
         assert fraction_of_bound([20.0] * 6) == pytest.approx(1.0)
+
+
+def _cross_channel_integrals(
+    fiber: FiberSpan, n_spans: int, offset_hz: float, phi: float,
+    cut_baud: float = BAUD, pump_baud: float = BAUD, *, spans_before: int = 0,
+) -> tuple[float, float]:
+    """(η_GN, η_corr) of one pump on the CUT over ``n_spans`` identical spans,
+    at equal powers, by midpoint quadrature on a grid of at least eight
+    points per cycle of the fastest phase. ``spans_before`` is the number of
+    such spans the pump has already crossed when the run starts (0: launched
+    with the CUT).
+
+    Both are integrals of the same integrand g = μ·χ_n over the CUT's band
+    (f₁) and the pump's band (f₂):
+
+        η_corr = (80/81) γ² Φ / B_k³ · ∫ df₁ |∫ g df₂|²     (Semrau 2019 Eq. 4)
+        η_GN   = (32/27) γ² / B_k²   · ∫∫ |g|² df₁ df₂
+
+    the second being the GN-model reference formula over the cross-channel
+    region for flat spectra (Poggiolini 2014 Eq. 1; twice 16/27 for the two
+    symmetric regions), evaluated at the CUT's centre as the kernel does.
+    μ(f₁, f₂) = ∫₀ᴸ e^(−αz) e^(jκz) dz is the exact single-span link function,
+    κ = −4π² β₂ f₁ (f₂ + Δf), and χ = Σ_m e^(jmκL) the span sum over the
+    run's spans, m counting the spans the pump has crossed, so nothing of
+    the closed forms' approximations (lossy span, |Δf| ≫ B_k, the
+    Dirac-delta limit, incoherent accumulation of the GN term) enters. The
+    phase that depends on f₂ is set by the pump's own accumulated
+    dispersion; what the CUT accumulated elsewhere is a factor common to
+    the run's spans and drops out of |χ|.
+    """
+    alpha, length = _power_alpha(fiber), fiber.length_m
+    phase = -4 * math.pi**2 * fiber.beta2_s2_per_m * length          # κL per Hz²
+    last = max(spans_before + n_spans, 4)
+    cycles_1 = last * abs(phase) * (abs(offset_hz) + pump_baud / 2) * cut_baud
+    cycles_2 = last * abs(phase) * (cut_baud / 2) * pump_baud
+    n1 = max(600, int(8 * cycles_1 / (2 * math.pi)))
+    n2 = max(600, int(8 * cycles_2 / (2 * math.pi)))
+    f1 = (-cut_baud / 2 + (np.arange(n1) + 0.5) * cut_baud / n1)[:, None]
+    f2 = (-pump_baud / 2 + (np.arange(n2) + 0.5) * pump_baud / n2)[None, :]
+    theta = f1 * (f2 + offset_hz) * phase
+    link = (1 - np.exp((-alpha + 1j * theta / length) * length)) / (alpha - 1j * theta / length)
+    spans = sum(np.exp(1j * m * theta) for m in range(spans_before, spans_before + n_spans))
+    g = link * spans
+    d1, d2 = cut_baud / n1, pump_baud / n2
+    gamma_sq = fiber.gamma_per_w_per_m**2
+    eta_gn = 32 / 27 * gamma_sq / pump_baud**2 * float(np.sum(np.abs(g) ** 2)) * d1 * d2
+    inner = np.sum(g, axis=1) * d2
+    eta_corr = 80 / 81 * gamma_sq * phi / pump_baud**3 * float(np.sum(np.abs(inner) ** 2)) * d1
+    return eta_gn, eta_corr
+
+
+class TestAgainstTheEgnIntegral:
+    """The whole chain — the kernel's GN term plus the correction of a run —
+    against direct quadrature of the cross-channel integrals, for a QPSK pump
+    launched with the CUT over identical 0.2 dB/km SSMF spans. This is what
+    PHYSICS.md § Known limitations quotes; the numbers in the comments are
+    measured, and the tolerances are those the approximation has, not ones
+    tuned to pass."""
+
+    @staticmethod
+    def _errors_db(length_km: float, offset_hz: float, n_spans: int) -> tuple[float, float]:
+        """(corrected, plain GN) cross-channel NLI of the kernel over the
+        integral's corrected NLI, in dB; positive is too much NLI."""
+        fiber = _fiber(length_km)
+        run = _run([length_km] * n_spans)
+        gn = _gn(run, offset_hz)
+        corrected = gn + cross_channel_correction(run, BAUD, offset_hz, BAUD, QPSK,
+                                                  pump_undispersed=True)
+        eta_gn, eta_corr = _cross_channel_integrals(fiber, n_spans, offset_hz, QPSK)
+        truth = (eta_gn + eta_corr) * 1e-3**2      # η·P² is the inverse SNR at 1 mW
+        return 10 * math.log10(corrected / truth), 10 * math.log10(gn / truth)
+
+    @pytest.mark.parametrize("length_km", [80.0, 100.0, 120.0])
+    def test_single_span_adjacent_pump(self, length_km: float) -> None:
+        """One span: the GN model is 7.4–7.6 dB high for a QPSK pump at
+        50 GHz, the corrected value 0.8–1.0 dB high (the |Δf| ≫ B_k
+        approximation of Eq. 5 is at its weakest beside the channel)."""
+        corrected, plain = self._errors_db(length_km, 50e9, 1)
+        assert 7.0 < plain < 8.0
+        assert 0.5 < corrected < 1.2
+
+    @pytest.mark.parametrize(("length_km", "low", "high"), [
+        (80.0, -3.0, -2.2),      # −2.6 dB measured
+        (100.0, -1.8, -1.0),     # −1.4 dB
+        (120.0, -1.2, -0.5),     # −0.8 dB
+    ])
+    def test_two_spans_over_correct_an_adjacent_pump(
+        self, length_km: float, low: float, high: float,
+    ) -> None:
+        """Two spans: ñ = n (Semrau Eq. 11) counts the slope twice where the
+        integral has grown by about one slope, so the corrected NLI of an
+        adjacent pump is low. A known limit of the closed form, pinned here
+        so a change to the rule is noticed."""
+        corrected, plain = self._errors_db(length_km, 50e9, 2)
+        assert low < corrected < high
+        assert abs(corrected) < plain      # still nearer than the GN model (3.9–4.3 dB high)
+
+    @pytest.mark.parametrize(("length_km", "n_spans", "tolerance_db"), [
+        (80.0, 5, 0.8), (80.0, 10, 0.45), (80.0, 20, 0.3),     # −0.74, −0.39, −0.24 dB measured
+        (100.0, 5, 0.4), (100.0, 10, 0.15),                    # −0.30, −0.07 dB
+    ])
+    def test_converges_for_an_adjacent_pump(
+        self, length_km: float, n_spans: int, tolerance_db: float,
+    ) -> None:
+        """From five spans on the corrected NLI of an adjacent pump is within
+        0.8 dB of the integral, and it closes on it as spans are added; the
+        GN model stays 2.2–2.9 dB high."""
+        corrected, plain = self._errors_db(length_km, 50e9, n_spans)
+        assert abs(corrected) < tolerance_db
+        assert plain > 2.0
+
+    @pytest.mark.parametrize(("n_spans", "low", "high"), [
+        (1, -0.3, 0.3),          # +0.06 dB measured
+        (5, -0.2, 0.4),          # +0.06 dB
+        (10, -0.4, 0.2),         # −0.14 dB
+    ])
+    def test_a_pump_four_channels_away(self, n_spans: int, low: float, high: float) -> None:
+        corrected, plain = self._errors_db(80.0, 200e9, n_spans)
+        assert low < corrected < high
+        assert plain > 3.0
+
+    def test_short_spans_are_outside_the_range(self) -> None:
+        """On 50 km spans (10 dB of loss) the GN closed form is itself 0.7 dB
+        low (the lossy-span approximation of Poggiolini 2014 Eq. 123) and the
+        correction is not, so the corrected NLI of an adjacent pump is 2–4 dB
+        low: the validity limit PHYSICS.md records."""
+        fiber = _fiber(50.0)
+        eta_gn, _ = _cross_channel_integrals(fiber, 1, 50e9, QPSK)
+        closed = _gn(_run([50.0]), 50e9) / 1e-3**2
+        assert -0.9 < 10 * math.log10(closed / eta_gn) < -0.5
+        corrected, _plain = self._errors_db(50.0, 50e9, 5)
+        assert -4.5 < corrected < -3.0     # −3.85 dB measured
+
+    @pytest.mark.parametrize(("spans_before", "low", "high"), [
+        (1, -0.3, 0.3),          # −0.03 dB measured: one span is enough to reach the slope
+        (3, -1.7, -1.0),         # −1.43 dB
+        (10, -2.3, -1.6),        # −2.04 dB
+    ])
+    def test_a_pump_that_joins_dispersed(self, spans_before: int, low: float, high: float) -> None:
+        """A pump that shares one span after ``spans_before`` spans elsewhere
+        gets the asymptotic term. One span of dispersion is enough for an
+        adjacent pump to reach that slope; the more dispersed it is, the
+        nearer it is to a Gaussian signal and the less the integral corrects,
+        which the rule does not follow: the corrected NLI is then low, and
+        the GN model (2.2, 0.9 and 0.2 dB high) becomes the better of the two."""
+        fiber = _fiber(80.0)
+        run = _run([80.0])
+        gn = _gn(run, 50e9)
+        corrected = gn + cross_channel_correction(run, BAUD, 50e9, BAUD, QPSK,
+                                                  pump_undispersed=False)
+        eta_gn, eta_corr = _cross_channel_integrals(fiber, 1, 50e9, QPSK,
+                                                    spans_before=spans_before)
+        error_db = 10 * math.log10(corrected / ((eta_gn + eta_corr) * 1e-3**2))
+        assert low < error_db < high
