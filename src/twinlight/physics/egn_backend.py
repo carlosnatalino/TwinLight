@@ -21,7 +21,13 @@ input and every fiber input (``_LinkPlan``).
 A channel launched at ``P`` sits ``P − SI power_dbm`` above the reference
 everywhere — amplifiers and ROADMs keep that offset, as GNPy's
 ``delta_pdb`` — so its ASE and NLI follow from the plan without walking the
-link again. Its neighbours are the *admitted lightpaths*: each one adds
+link again. Where an amplifier's equipment model varies over frequency (NF
+ripple, gain ripple, a tilt target), the plan also holds what a channel's
+own frequency adds (``_LinkProfile``): GNPy's NF ripple at each amplifier,
+and the gain deviations accumulated up to each amplifier and fiber input,
+with the SI comb carried along the link as GNPy would propagate it.
+
+A channel's neighbours are the *admitted lightpaths*: each one adds
 cross-channel NLI in exactly the fibers both paths traverse, at its own
 power and frequency. The line is therefore as loaded as the network is,
 which is the difference from the GNPy backend (fully loaded SI comb).
@@ -45,9 +51,11 @@ import itertools
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
+
+import numpy as np
 
 from twinlight.config import TwinConfig
 from twinlight.loader.egn_topology import (
@@ -74,6 +82,7 @@ from twinlight.physics.backend import LitChannel
 from twinlight.physics.channel_plan import (
     common_band,
     load_spectral_defaults,
+    si_comb,
 )
 from twinlight.physics.egn_kernel import (
     DEFAULT_BETA_2_S2_PER_M,
@@ -110,6 +119,35 @@ NoiseFigureModel = Callable[[float, float], float]
 
 
 @dataclass(frozen=True)
+class ReferenceComb:
+    """The channels an amplifier's gain profile is normalised over: the SI
+    comb (``physics/channel_plan.py:si_comb``)."""
+
+    frequency_hz: np.ndarray
+    baud_rate_hz: float
+    slot_width_hz: float
+    roll_off: float
+
+
+@dataclass(frozen=True)
+class FrequencyResponse:
+    """How one amplifier's noise figure and gain vary over frequency.
+
+    ``evaluate(gain_db, comb, input_dbm, frequency_hz)`` gives, at the
+    operating gain ``gain_db`` with the comb's channels at ``input_dbm``
+    (one per comb channel) at the amplifier input, the NF ripple [dB] (the
+    NF minus the band average) and the gain minus the operating gain [dB],
+    at each of ``frequency_hz``. Both are linear in frequency between
+    consecutive ``knots_hz``.
+    """
+
+    knots_hz: np.ndarray
+    evaluate: Callable[
+        [float, ReferenceComb, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]
+    ]
+
+
+@dataclass(frozen=True)
 class EquipmentModels:
     """What the equipment library adds to the topology JSON.
 
@@ -121,6 +159,10 @@ class EquipmentModels:
     noise_figure: dict[str, NoiseFigureModel]
     # Fiber UID → (γ [1/W/m], |β₂| [s²/m]) at the fiber's reference frequency.
     nonlinearity: dict[str, tuple[float, float]]
+    # EDFA UID → its frequency response, for the amplifiers whose model
+    # varies over frequency (an NF or gain ripple, or a tilt target); an
+    # amplifier absent here has a flat NF and gain.
+    frequency_response: dict[str, FrequencyResponse] = field(default_factory=dict)
 
 
 _NO_MODELS = EquipmentModels(edfa_bands={}, noise_figure={}, nonlinearity={})
@@ -207,6 +249,10 @@ def _designed_topology_json(
             )
             for el in fibers
         },
+        frequency_response={
+            el.uid: _gnpy_frequency_response(el)
+            for el in edfas if _varies_over_frequency(el)
+        },
     )
     return result, models
 
@@ -234,6 +280,87 @@ def _gnpy_noise_figure(edfa: Any) -> NoiseFigureModel:
     return noise_figure_db
 
 
+def _varies_over_frequency(edfa: Any) -> bool:
+    """Whether GNPy gives the amplifier's channels different NFs or gains:
+    an NF or gain ripple in its equipment model, or a tilt target (which
+    ``Edfa._gain_profile`` applies through the dynamic gain tilt). Without
+    them ``_calc_nf`` adds a zero ripple and the gain profile is flat."""
+    params = edfa.params
+    return bool(
+        np.any(np.asarray(params.nf_ripple, dtype=float) != 0.0)
+        or np.any(np.asarray(params.gain_ripple, dtype=float) != 0.0)
+        or edfa.tilt_target
+    )
+
+
+def _gnpy_frequency_response(edfa: Any) -> FrequencyResponse:
+    """GNPy's frequency-resolved model of one designed amplifier.
+
+    When GNPy propagates, ``Edfa.interpol_params`` gives each channel its
+    own noise figure and gain:
+
+    - NF(f) = nf_avg + nf_ripple(f) (``Edfa._calc_nf``), the band average of
+      ``_gnpy_noise_figure`` plus the equipment model's ripple;
+    - G(f) = gain_ripple(f) + gain_flatmax − voa + dgt(f)·x
+      (``Edfa._gain_profile``; dynamic gain tilt of di Muro, J. Lightwave
+      Technol. 18(3):343, 2000 [diMuro_2000]), where voa and x make the gain
+      averaged over the carriers, at their input powers, the operating gain
+      and give the tilt target.
+
+    nf_ripple, gain_ripple and dgt are the equipment tables interpolated
+    linearly over GNPy's grid (``arrange_frequencies`` from f_min to f_max,
+    then ``numpy.interp``), so both responses are linear between the grids'
+    points, ``knots_hz``.
+
+    ``evaluate`` runs ``interpol_params`` on the comb at its input powers, so
+    voa and x are GNPy's own. G(f) is affine in the interpolated gain ripple
+    and dgt with the ripple's coefficient one, so x and the constant follow
+    exactly from the comb's gains (a straight-line fit with no residual),
+    and the response is GNPy's at any frequency, not only the comb's. The
+    element is private to this backend; each call sets what it reads.
+    """
+    from gnpy.core.info import create_arbitrary_spectral_information
+    from gnpy.core.utils import arrange_frequencies
+
+    params = edfa.params
+
+    def table(values: Any) -> tuple[np.ndarray, np.ndarray]:
+        values = np.atleast_1d(np.asarray(values, dtype=float))
+        return arrange_frequencies(values.size, params.f_min, params.f_max), values
+
+    nf_grid, nf_ripple = table(params.nf_ripple)
+    gain_grid, gain_ripple = table(params.gain_ripple)
+    dgt_grid, dgt = table(params.dgt)
+    knots = np.unique(np.concatenate((nf_grid, gain_grid, dgt_grid)))
+
+    def evaluate(
+        gain_db: float, comb: ReferenceComb, input_dbm: np.ndarray, frequency_hz: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        edfa.effective_gain = gain_db
+        edfa.interpol_params(create_arbitrary_spectral_information(
+            comb.frequency_hz, pch=10.0 ** (input_dbm / 10.0) * 1e-3,
+            baud_rate=comb.baud_rate_hz, slot_width=comb.slot_width_hz,
+            roll_off=comb.roll_off, tx_osnr=100.0,
+        ))
+        # interpol_params may lower effective_gain to the amplifier's p_max:
+        # the deviation is taken from the gain it settled on.
+        offset = (np.asarray(edfa.gprofile, dtype=float) - edfa.effective_gain
+                  - edfa.interpol_gain_ripple)
+        tilt = np.asarray(edfa.interpol_dgt, dtype=float)
+        if np.ptp(tilt) > 0.0:
+            slope, constant = (float(c) for c in np.polyfit(tilt, offset, 1))
+        else:
+            slope, constant = 0.0, float(np.mean(offset))
+        if np.max(np.abs(offset - (slope * tilt + constant))) > 1e-6:
+            raise ValueError(f"{edfa.uid}: GNPy's gain profile is not ripple + tilt")
+        frequency_hz = np.asarray(frequency_hz, dtype=float)
+        gain = (np.interp(frequency_hz, gain_grid, gain_ripple)
+                + slope * np.interp(frequency_hz, dgt_grid, dgt) + constant)
+        return np.interp(frequency_hz, nf_grid, nf_ripple), gain
+
+    return FrequencyResponse(knots_hz=knots, evaluate=evaluate)
+
+
 # Per-attribute writable contract — mirrors physics/element_params.py
 # with the subset the GN model reads: a fiber's attenuation and its input
 # padding, an amplifier's noise figure. ROADM knobs and EDFA gain/tilt/VOA
@@ -254,7 +381,7 @@ class _AmplifierStage:
     uid: str | None            # None: the implicit amplifier after a bare span
     input_dbm: float           # reference channel at the amplifier input
     gain_db: float
-    noise_figure_db: float
+    noise_figure_db: float     # band average (GNPy's nf_avg), or an nf0 write
 
 
 @dataclass(frozen=True)
@@ -267,18 +394,68 @@ class _FiberStage:
     length_km: float
 
 
+def _at(knots: np.ndarray, table: np.ndarray, frequency_hz: np.ndarray) -> np.ndarray:
+    """Every row of ``table`` at each of ``frequency_hz``: (rows, frequencies).
+
+    The rows are linear between consecutive ``knots`` and held at the end
+    values beyond them, which is what ``numpy.interp`` does to one row.
+    """
+    f = np.clip(frequency_hz, knots[0], knots[-1])
+    i = np.clip(np.searchsorted(knots, f, side="right") - 1, 0, knots.size - 2)
+    w = (f - knots[i]) / (knots[i + 1] - knots[i])
+    result: np.ndarray = table[:, i] * (1.0 - w) + table[:, i + 1] * w
+    return result
+
+
+@dataclass(frozen=True)
+class _LinkProfile:
+    """What a channel's own frequency changes along a link whose amplifiers
+    vary over frequency (``FrequencyResponse``).
+
+    ``rows`` are functions of frequency sampled at ``knots_hz``, linear
+    between consecutive knots and constant beyond the ends, as the
+    amplifiers' responses are, so :func:`_at` gives them exactly at any
+    frequency: per amplifier its NF ripple (the NF minus the stage's band
+    average), then per amplifier and per fiber the power offset at its
+    input — a channel's power minus the reference channel's there. The
+    offsets are zero at the link's start, where a ROADM (or the
+    transmitter) sets every channel to its target.
+    """
+
+    knots_hz: np.ndarray
+    rows: np.ndarray       # (2 × amplifiers + fibers, knots)
+    amplifiers: int
+
+    def at(self, frequency_hz: float) -> tuple[list[float], list[float], list[float]]:
+        """At one frequency: each amplifier's NF ripple and input offset,
+        and each fiber's input offset [dB]."""
+        values = _at(self.knots_hz, self.rows, np.array([frequency_hz]))[:, 0].tolist()
+        n = self.amplifiers
+        return values[:n], values[n:2 * n], values[2 * n:]
+
+    def fiber_offsets(self, frequency_hz: np.ndarray) -> list[list[float]]:
+        """Each fiber's input offset [dB] at each of ``frequency_hz``."""
+        rows = self.rows[2 * self.amplifiers:]
+        result: list[list[float]] = _at(self.knots_hz, rows, frequency_hz).tolist()
+        return result
+
+
 @dataclass(frozen=True)
 class _LinkPlan:
     amplifiers: tuple[_AmplifierStage, ...]
     fibers: tuple[_FiberStage, ...]
+    # None when every amplifier of the link is flat: every channel then sits
+    # at the reference channel's power, offset by its launch power.
+    profile: _LinkProfile | None = None
 
 
 @dataclass(frozen=True)
 class _Pump:
     """A lit channel as a neighbour of the channel under test."""
 
+    frequency_hz: float
     offset_hz: float           # its frequency minus the channel under test's
-    power_offset_db: float     # its power above the reference channel's
+    power_offset_db: float     # its launch power above the reference channel's
     baud_rate_hz: float
     excess_kurtosis: float
     # The fibers its light reaches, by UID, with their position along its
@@ -435,19 +612,44 @@ class EgnBackend:
         budget = NoiseBudget()
         position = 0  # of the fiber along this channel's route
         for plan in plans:
-            for amp in plan.amplifiers:
+            # Where the link's amplifiers vary over frequency, this channel
+            # and each pump are offset from the reference channel by their
+            # own frequency's gain deviation, and the ASE takes this
+            # channel's NF there; a flat link adds nothing.
+            profile = plan.profile
+            if profile is not None:
+                nf_ripple, amp_offset, fiber_offset = profile.at(centre_frequency_hz)
+                # The pumps in this link: pump index → its column.
+                column = {index: c for c, index in enumerate(sorted({
+                    index for fiber in plan.fibers for index in neighbours.get(fiber.uid, ())
+                }))}
+                pump_offset = profile.fiber_offsets(
+                    np.array([pumps[index].frequency_hz for index in column]),
+                ) if column else []
+            for j, amp in enumerate(plan.amplifiers):
+                nf_db = amp.noise_figure_db
+                input_dbm = amp.input_dbm + offset_db
+                if profile is not None:
+                    nf_db += nf_ripple[j]
+                    input_dbm += amp_offset[j]
                 budget.add_ase(
-                    ase_power(nf_db_to_linear(amp.noise_figure_db), baud_hz, centre_frequency_hz),
-                    dbm_to_w(amp.input_dbm + offset_db),
+                    ase_power(nf_db_to_linear(nf_db), baud_hz, centre_frequency_hz),
+                    dbm_to_w(input_dbm),
                 )
-            for fiber in plan.fibers:
-                cut_w = dbm_to_w(fiber.input_dbm + offset_db)
+            for i, fiber in enumerate(plan.fibers):
+                cut_dbm = fiber.input_dbm + offset_db
+                if profile is not None:
+                    cut_dbm += fiber_offset[i]
+                cut_w = dbm_to_w(cut_dbm)
                 # Each pump's GN term, summed in line-load order as
                 # cross_channel_nli_power sums them.
                 cross: list[float] = []
                 for index in neighbours.get(fiber.uid, ()):
                     pump = pumps[index]
-                    pump_w = dbm_to_w(fiber.input_dbm + pump.power_offset_db)
+                    pump_dbm = fiber.input_dbm + pump.power_offset_db
+                    if profile is not None:
+                        pump_dbm += pump_offset[i][column[index]]
+                    pump_w = dbm_to_w(pump_dbm)
                     nli_w = pump_nli_power(
                         fiber.span, cut_w, baud_hz,
                         Neighbour(pump.offset_hz, pump_w, pump.baud_rate_hz),
@@ -509,6 +711,7 @@ class EgnBackend:
                 }
                 self._route_lit_fibers[channel.path_uids] = lit
             pumps.append(_Pump(
+                frequency_hz=channel.centre_frequency_hz,
                 offset_hz=offset_hz,
                 power_offset_db=channel.launch_power_dbm - reference_dbm,
                 baud_rate_hz=channel.baud_rate_hz,
@@ -613,9 +816,82 @@ class EgnBackend:
             level, stage = self._inline_amplifier(span, fiber_out, restore_dbm=level)
             amplifiers.append(stage)
 
-        plan = _LinkPlan(amplifiers=tuple(amplifiers), fibers=tuple(fibers))
+        plan = _LinkPlan(
+            amplifiers=tuple(amplifiers), fibers=tuple(fibers),
+            # One amplifier follows each fiber; any other is the booster,
+            # which precedes them all.
+            profile=self._link_profile(amplifiers, boosted=len(amplifiers) > len(fibers)),
+        )
         self._link_plans[link_id] = plan
         return plan
+
+    def _link_profile(
+        self, amplifiers: Sequence[_AmplifierStage], *, boosted: bool,
+    ) -> _LinkProfile | None:
+        """The link's per-frequency offsets (``_LinkProfile``), or None when
+        none of its amplifiers varies over frequency.
+
+        The SI comb is carried along the link as GNPy propagates it: it
+        leaves the ROADM flat at the reference power, each amplifier applies
+        its gain profile, normalised over the comb at the per-channel powers
+        reaching it, and the fibers' flat losses keep the differences. The
+        ROADM at the far end equalises every channel again, so the offsets
+        start from zero on every link.
+        """
+        responses: list[FrequencyResponse | None] = []
+        for stage in amplifiers:
+            response = (self._models.frequency_response.get(stage.uid)
+                        if stage.uid is not None else None)
+            responses.append(response)
+        if not any(responses):
+            return None
+        defaults = self.spectral_defaults
+        # The comb the line carries: the SI channels inside the band every
+        # amplifier of the link passes (each would drop the others).
+        frequency, in_band = si_comb(defaults, common_band(
+            [self._models.edfa_bands[stage.uid] for stage in amplifiers
+             if stage.uid in self._models.edfa_bands],
+            defaults,
+        ))
+        comb = ReferenceComb(
+            frequency_hz=frequency[in_band], baud_rate_hz=defaults.baud_rate_hz,
+            slot_width_hz=defaults.spacing_hz, roll_off=defaults.roll_off,
+        )
+        knots = np.unique(np.concatenate([r.knots_hz for r in responses if r is not None]))
+        # Evaluated at the knots (the profile's rows) and at the comb's
+        # channels (whose powers each amplifier normalises its gain over).
+        at = np.concatenate((knots, comb.frequency_hz))
+        offset = np.zeros(at.size)  # after the amplifiers walked so far
+        nf_rows: list[np.ndarray] = []
+        input_rows: list[np.ndarray] = []
+        after: list[np.ndarray] = []  # the offset after each amplifier
+        for stage, response in zip(amplifiers, responses, strict=True):
+            input_rows.append(offset[:knots.size])
+            ripple = np.zeros(knots.size)
+            if response is not None:
+                try:
+                    nf, gain = response.evaluate(
+                        stage.gain_db, comb, stage.input_dbm + offset[knots.size:], at,
+                    )
+                except Exception:  # a gap in a model must not stop the QoT
+                    logger.warning("GNPy frequency response failed for %s; taken as flat",
+                                   stage.uid, exc_info=True)
+                else:
+                    ripple = nf[:knots.size]
+                    offset = offset + gain
+            nf_rows.append(ripple)
+            after.append(offset[:knots.size])
+        # Fiber i follows the booster (if any) and the amplifiers after the
+        # fibers before it.
+        first = 1 if boosted else 0
+        fiber_rows = [
+            after[first + i - 1] if first + i > 0 else np.zeros(knots.size)
+            for i in range(len(amplifiers) - first)
+        ]
+        return _LinkProfile(
+            knots_hz=knots, rows=np.array(nf_rows + input_rows + fiber_rows),
+            amplifiers=len(amplifiers),
+        )
 
     def _booster(
         self, amp: EgnAmplifierData, reference_dbm: float,
@@ -661,8 +937,9 @@ class EgnBackend:
         return output, self._stage(amp, amp_in, gain)
 
     def _stage(self, amp: EgnAmplifierData, input_dbm: float, gain_db: float) -> _AmplifierStage:
-        """An amplifier stage with its noise figure: a /config ``nf0`` write,
-        else GNPy's NF model at this gain, else the JSON's figure."""
+        """An amplifier stage with its band-average noise figure: a /config
+        ``nf0`` write, else GNPy's NF model at this gain, else the JSON's
+        figure. The ripple over frequency is the link profile's."""
         nf = self._overrides.get(amp.uid, {}).get("nf0")
         if nf is None:
             model = self._models.noise_figure.get(amp.uid)
@@ -698,7 +975,8 @@ class EgnBackend:
 
     def read_attribute(self, uid: str, attr: str) -> Any:
         """The value propagation uses: a write, else the loaded value; for an
-        amplifier's ``nf0``, its noise figure at the current operating gain."""
+        amplifier's ``nf0``, its band-average noise figure at the current
+        operating gain (a channel's NF adds the ripple at its frequency)."""
         loc = self._locate(uid)
         if loc.kind == "fiber":
             if attr not in _EGN_FIBER_ATTRS:
@@ -776,8 +1054,10 @@ class EgnBackend:
             "Edfa": {
                 "nf0": {"type": "float", "unit": "dB",
                         "min": 3.0, "max": 12.0,
-                        "description": "Amplifier noise figure (replaces the "
-                                       "equipment model's figure at the operating gain)"},
+                        "description": "Amplifier noise figure, band average "
+                                       "(replaces the equipment model's figure at "
+                                       "the operating gain; the model's NF ripple, "
+                                       "if it has one, still applies per channel)"},
             },
             "Roadm": {},  # no writable params under EGN
         }
