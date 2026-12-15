@@ -114,6 +114,27 @@ def common_band(
     return [(float(r["f_min"]), float(r["f_max"])) for r in ranges]
 
 
+def si_comb(
+    defaults: SpectralDefaults, bands: list[tuple[float, float]] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The SI comb's channel centres [Hz] and which of them lie in ``bands``.
+
+    A channel is in band when its whole slot (``spacing`` wide) is inside one
+    of ``bands`` (``gnpy.core.info.is_in_band``); with ``bands`` None (no
+    amplifier model) every channel is.
+    """
+    count = round((defaults.f_max_hz - defaults.f_min_hz) / defaults.spacing_hz) + 1
+    frequency = defaults.f_min_hz + defaults.spacing_hz * np.arange(count)
+    if bands is None:
+        return frequency, np.ones(count, dtype=bool)
+    lower = frequency - defaults.spacing_hz / 2
+    upper = frequency + defaults.spacing_hz / 2
+    in_band = np.zeros(count, dtype=bool)
+    for f_min, f_max in bands:
+        in_band |= (lower >= f_min) & (upper <= f_max)
+    return frequency, in_band
+
+
 @dataclass(frozen=True)
 class LineComb:
     """The channels launched on a path: the SI comb with the service inserted.
@@ -155,19 +176,11 @@ def line_comb(
     since the first EDFA would drop them. The service channel itself is kept:
     admission only assigns in-band spectrum.
     """
-    count = round((defaults.f_max_hz - defaults.f_min_hz) / defaults.spacing_hz) + 1
-    si_frequency = defaults.f_min_hz + defaults.spacing_hz * np.arange(count)
-    clear = (
+    si_frequency, in_band = si_comb(defaults, bands)
+    clear = in_band & (
         np.abs(si_frequency - centre_frequency_hz)
         >= (defaults.spacing_hz + media_channel_width_hz) / 2
     )
-    if bands is not None:
-        lower = si_frequency - defaults.spacing_hz / 2
-        upper = si_frequency + defaults.spacing_hz / 2
-        in_band = np.zeros(count, dtype=bool)
-        for f_min, f_max in bands:
-            in_band |= (lower >= f_min) & (upper <= f_max)
-        clear &= in_band
     kept = si_frequency[clear]
 
     frequency = np.append(kept, centre_frequency_hz)
